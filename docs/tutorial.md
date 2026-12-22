@@ -16,6 +16,7 @@
   - [Крок 0.4 — Налаштування git та доступу до GitHub](#крок-04--налаштування-git-та-доступу-до-github)
   - [Крок 0.5 — Ініціалізація проєкту через `uv`](#крок-05--ініціалізація-проєкту-через-uv)
   - [Крок 0.6 — `.gitignore`, перший коміт і репозиторій на GitHub](#крок-06--gitignore-перший-коміт-і-репозиторій-на-github)
+  - [Крок 0.7 — Залежності, `ruff`, `mypy`, `pytest` і перший Pull Request](#крок-07--залежності-ruff-mypy-pytest-і-перший-pull-request)
 
 ---
 
@@ -402,3 +403,161 @@ $ git status                 # гілка main відповідає origin/main,
 $ git log --format='%h %an <%ae> %s'   # email має бути noreply
 $ gh repo view --web         # відкрити сторінку репозиторію
 ```
+
+⚠️ **`gh repo view --web` у WSL** може видати `exec: "xdg-open,...": executable file not found`: у Linux-частині
+немає браузера. На репозиторій це не впливає. Адресу з рядка `Opening https://...` можна відкрити через `Ctrl+клік`.
+
+---
+
+### Крок 0.7 — Залежності, `ruff`, `mypy`, `pytest` і перший Pull Request
+
+**Що робимо:** додаємо залежності, вмикаємо перевірки якості й проводимо зміни через PR.
+
+#### 0.7.1 Гілка
+
+```bash
+$ git switch -c chore/tooling
+```
+
+💡 **Навіщо гілка.** `main` має завжди бути робочою. Зміни готуємо окремо, переглядаємо в PR і лише тоді зливаємо.
+Незакомічені правки `git switch -c` переносить у нову гілку разом із вами.
+
+#### 0.7.2 Залежності
+
+```bash
+$ uv add "matrix-nio[e2e]>=0.26.0" "vodozemac>=0.10.0" "markdown-it-py>=4.4.0" "aiosqlite>=0.22.1"
+$ uv add --optional pydantic "pydantic>=2.14" "pydantic-settings>=2.16"
+$ uv add --dev ruff mypy pytest "pytest-asyncio>=1.5.0" pytest-cov
+$ uv sync --all-extras
+```
+
+| Група | Хто її отримує |
+| :--- | :--- |
+| `dependencies` | Кожен, хто встановить `mxflow` |
+| `optional-dependencies` (екстра) | Лише той, хто попросить: `mxflow[pydantic]` |
+| `dependency-groups.dev` | Лише розробники `mxflow`; у зібраний пакет не потрапляє |
+
+#### 0.7.3 Налаштування інструментів
+
+Додати в кінець `pyproject.toml`:
+
+```toml
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "ANN", "ASYNC", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
+markers = ["integration: тести, яким потрібен запущений Synapse"]
+```
+
+- `select` — набори правил: `E`/`W`/`F` — стиль і явні помилки, `I` — порядок імпортів, `UP` — сучасний синтаксис,
+  `B` — типові баги, `ANN` — обов'язкові анотації (зокрема заборона `Any`), `ASYNC` — помилки в асинхронному коді,
+  `SIM` — спрощення, `RUF` — власні правила Ruff.
+- `ignore = ["RUF001", ...]` — ці правила скаржаться на літери, схожі на латинські («а», «о», «і»), тобто на звичайний український текст.
+- `strict = true` — `mypy` вимагає типів усюди. На порожньому проєкті це нічого не коштує, а ввімкнути пізніше — дорого.
+- `asyncio_mode = "auto"` — асинхронні тести запускаються без декоратора на кожному.
+- `--strict-markers` — друкарська помилка в назві маркера стає помилкою, а не тихо ігнорується.
+
+#### 0.7.4 Перший код і тест
+
+`src/mxflow/__init__.py` (замінити вміст повністю):
+
+```python
+# src/mxflow/__init__.py
+"""mxflow — ООП-фреймворк для розробки Matrix-ботів."""
+
+from importlib.metadata import version
+
+__version__ = version("mxflow")
+```
+
+`tests/unit/test_package.py` (новий файл):
+
+```python
+# tests/unit/test_package.py
+"""Перевірки, що пакет встановлено й він імпортується."""
+
+import mxflow
+
+
+def test_version_is_available() -> None:
+    """Пакет повідомляє свою версію з метаданих."""
+    assert mxflow.__version__ == "0.1.0"
+```
+
+💡 Версія читається з метаданих пакета, тож живе в одному місці — у `pyproject.toml`.
+
+#### 0.7.5 Чотири перевірки
+
+```bash
+$ uv run ruff check .
+$ uv run ruff format --check .
+$ uv run mypy src tests
+$ uv run pytest -m "not integration"
+```
+
+Якщо `format --check` скаржиться, виправляє `uv run ruff format .`; багато зауважень `check` — `uv run ruff check --fix .`.
+
+#### 0.7.6 Коміт і Pull Request
+
+```bash
+$ git add .
+$ git status
+$ git commit -m "chore: додати залежності та налаштувати ruff, mypy і pytest"
+$ git push -u origin chore/tooling
+$ gh pr create --base main --title "chore: залежності та інструменти якості" --body "Етап 0: залежності, ruff, mypy --strict, pytest і перший тест."
+```
+
+💡 `-u` пов'язує локальну гілку з віддаленою: далі досить просто `git push`.
+
+#### 0.7.7 Що таке Pull Request, рев'ю та злиття
+
+**PR (Pull Request)** — «запит на втягування»: ви просите власника гілки `main` *втягнути* (pull) зміни з вашої гілки.
+У GitLab те саме називається **MR (Merge Request)**, «запит на злиття».
+
+PR — це не копія коду, а порівняння двох гілок. Тому новий `git push` у ту саму гілку оновлює відкритий PR автоматично,
+і створювати новий після виправлень не треба.
+
+| Вкладка на GitHub | Що там |
+| :--- | :--- |
+| *Conversation* | Опис, обговорення, кнопка Merge |
+| *Commits* | Коміти гілки |
+| *Checks* | Результати CI |
+| *Files changed* | Різниця: зелене додано, червоне видалено. Тут роблять рев'ю |
+
+**Виправлення після рев'ю** — звичайний коміт у ту саму гілку. Приклад: тест опинився в `tests/` замість `tests/unit/`:
+
+```bash
+$ mkdir -p tests/unit
+$ git mv tests/test_package.py tests/unit/test_package.py
+$ uv run pytest -m "not integration"
+$ git add .
+$ git commit -m "test: перенести test_package.py до tests/unit"
+$ git push
+```
+
+💡 `git mv` переміщує файл і одразу додає це переміщення в індекс.
+
+**Злиття:**
+
+```bash
+$ gh pr merge --squash --delete-branch
+$ git switch main
+$ git pull
+```
+
+💡 `--squash` склеює всі коміти гілки в один: у `main` одна задача дорівнює одному коміту, без проміжних виправлень.
+`--delete-branch` прибирає вже непотрібну гілку локально й на GitHub.
