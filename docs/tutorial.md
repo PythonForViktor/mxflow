@@ -522,3 +522,42 @@ $ gh pr create --base main --title "chore: залежності та інстр�
 ```
 
 💡 `-u` пов'язує локальну гілку з віддаленою: далі досить просто `git push`.
+
+#### 0.7.7 Що таке Pull Request, рев'ю та злиття
+
+**PR (Pull Request)** — «запит на втягування»: ви просите власника гілки `main` *втягнути* (pull) зміни з вашої гілки.
+У GitLab те саме називається **MR (Merge Request)**, «запит на злиття».
+
+PR — це не копія коду, а порівняння двох гілок. Тому новий `git push` у ту саму гілку оновлює відкритий PR автоматично,
+і створювати новий після виправлень не треба.
+
+| Вкладка на GitHub | Що там |
+| :--- | :--- |
+| *Conversation* | Опис, обговорення, кнопка Merge |
+| *Commits* | Коміти гілки |
+| *Checks* | Результати CI |
+| *Files changed* | Різниця: зелене додано, червоне видалено. Тут роблять рев'ю |
+
+**Виправлення після рев'ю** — звичайний коміт у ту саму гілку. Приклад: тест опинився в `tests/` замість `tests/unit/`:
+
+```bash
+$ mkdir -p tests/unit
+$ git mv tests/test_package.py tests/unit/test_package.py
+$ uv run pytest -m "not integration"
+$ git add .
+$ git commit -m "test: перенести test_package.py до tests/unit"
+$ git push
+```
+
+💡 `git mv` переміщує файл і одразу додає це переміщення в індекс.
+
+**Злиття:**
+
+```bash
+$ gh pr merge --squash --delete-branch
+$ git switch main
+$ git pull
+```
+
+💡 `--squash` склеює всі коміти гілки в один: у `main` одна задача дорівнює одному коміту, без проміжних виправлень.
+`--delete-branch` прибирає вже непотрібну гілку локально й на GitHub.
