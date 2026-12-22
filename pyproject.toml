@@ -1,0 +1,14 @@
+[project]
+name = "mxflow"
+version = "0.1.0"
+description = "ООП-фреймворк для Matrix-ботів на Python 3.14+"
+readme = "README.md"
+authors = [
+    { name = "Viktor", email = "213172589+PythonForViktor@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"

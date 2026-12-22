@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Секрети
+.env
+
+# Стан бота: ключі шифрування та бази даних
+crypto_store/
+*.sqlite3
+*.sqlite3-*
+
+# Кеші інструментів
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
