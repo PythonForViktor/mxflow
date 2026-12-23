@@ -18,6 +18,7 @@
   - [Крок 0.6 — `.gitignore`, перший коміт і репозиторій на GitHub](#крок-06--gitignore-перший-коміт-і-репозиторій-на-github)
   - [Крок 0.7 — Залежності, `ruff`, `mypy`, `pytest` і перший Pull Request](#крок-07--залежності-ruff-mypy-pytest-і-перший-pull-request)
   - [Крок 0.8 — CI: автоматичні перевірки на GitHub Actions](#крок-08--ci-автоматичні-перевірки-на-github-actions)
+  - [Крок 0.9 — Захист гілки `main`](#крок-09--захист-гілки-main)
 
 ---
 
@@ -701,3 +702,89 @@ $ git pull
 ```
 
 Новий PR не потрібен: `git push` доповнює відкритий, і CI запускається знову.
+
+---
+
+### Крок 0.9 — Захист гілки `main`
+
+**Навіщо:** зараз CI лише повідомляє про помилки, але не заважає злити червоний PR чи зробити `git push` просто в `main`.
+**Ruleset** (набір правил) на GitHub це забороняє, тож у `main` завжди перевірений код.
+
+#### 0.9.1 Створити правила
+
+Це одна довга команда для **термінала**, файл створювати не треба. Скопіюйте весь блок від `gh api` до останнього `JSON`,
+вставте (`Ctrl+Shift+V`) і натисніть Enter. Замість `<login>` підставте свій логін GitHub.
+Успіх — відповідь, у якій є `"name": "protect-main"`. Те саме можна налаштувати на сайті: *Settings → Rules → Rulesets*.
+
+```bash
+$ gh api --method POST repos/<login>/mxflow/rulesets --input - <<'JSON'
+{
+  "name": "protect-main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false,
+        "allowed_merge_methods": ["squash"]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "required_status_checks": [{ "context": "Python 3.14" }]
+      }
+    }
+  ]
+}
+JSON
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `gh api --method POST` | Надсилає запит до GitHub API; `POST` означає «створити» |
+| `--input - <<'JSON' ... JSON` | Тіло запиту — текст між двома мітками `JSON` |
+| `enforcement: active` | Правила діють одразу |
+| `~DEFAULT_BRANCH` | Правила стосуються головної гілки, тобто `main` |
+| `deletion` | Забороняє видалити гілку |
+| `non_fast_forward` | Забороняє `git push --force`, який переписує історію |
+| `pull_request` | Зміни лише через PR, злиття лише через squash |
+| `required_approving_review_count: 0` | Схвалення не потрібне: власний PR схвалити не можна, а працюємо самі |
+| `required_status_checks` | Без зеленої перевірки `Python 3.14` злити не можна. 3.15 експериментальна, тому її не вимагаємо |
+
+⚠️ `Python 3.14` — це назва job із `ci.yml`. Якщо її змінити там, треба змінити й у правилах, інакше PR чекатимуть вічно.
+
+#### 0.9.2 Перевірити, що захист працює
+
+```bash
+$ git commit --allow-empty -m "test: перевірка захисту main"
+$ git push
+$ git reset --soft HEAD~1
+```
+
+`git push` **має** завершитися помилкою `GH013: Repository rule violations found`. Остання команда прибирає тестовий коміт.
+
+⚠️ Саме `--soft`: він скасовує коміт, але не чіпає файли. `--hard` стер би всі незакомічені зміни.
+
+#### 0.9.3 Зберегти зміни через PR
+
+```bash
+$ git switch -c docs/branch-protection
+$ git add .
+$ git commit -m "docs: описати захист гілки main"
+$ git push -u origin docs/branch-protection
+$ gh pr create --base main --title "docs: захист гілки main" --body "Крок 0.9 самовчителя."
+$ gh pr checks --watch
+$ gh pr merge --squash --delete-branch
+```
