@@ -19,6 +19,8 @@
   - [Крок 0.7 — Залежності, `ruff`, `mypy`, `pytest` і перший Pull Request](#крок-07--залежності-ruff-mypy-pytest-і-перший-pull-request)
   - [Крок 0.8 — CI: автоматичні перевірки на GitHub Actions](#крок-08--ci-автоматичні-перевірки-на-github-actions)
   - [Крок 0.9 — Захист гілки `main`](#крок-09--захист-гілки-main)
+  - [Крок 0.10 — Тестовий сервер: Synapse та Element Web у Docker](#крок-010--тестовий-сервер-synapse-та-element-web-у-docker)
+  - [Крок 0.11 — Токен бота, `.env` і `.env.example`](#крок-011--токен-бота-env-і-envexample)
 
 ---
 
@@ -785,6 +787,228 @@ $ git add .
 $ git commit -m "docs: описати захист гілки main"
 $ git push -u origin docs/branch-protection
 $ gh pr create --base main --title "docs: захист гілки main" --body "Крок 0.9 самовчителя."
+$ gh pr checks --watch
+$ gh pr merge --squash --delete-branch
+```
+
+---
+
+### Крок 0.10 — Тестовий сервер: Synapse та Element Web у Docker
+
+**Навіщо:** боту потрібен Matrix-сервер. На власному можна безпечно експериментувати, без інтернету й чужих кімнат.
+
+- **Synapse** — сервер Matrix: зберігає користувачів, кімнати й повідомлення.
+- **Element Web** — чат у браузері, через який ми писатимемо боту.
+- **Docker** запускає програму в ізольованому контейнері; **Docker Compose** описує кілька контейнерів в одному файлі.
+
+#### 0.10.1 Звільнити порт і створити гілку (термінал)
+
+Порт 8008 може використовувати лише одна програма. Якщо там уже працює інший контейнер `synapse`, зупиніть його:
+
+```bash
+$ docker stop synapse
+$ git switch -c chore/docker-stand
+$ mkdir -p docker
+```
+
+💡 `docker stop` нічого не видаляє. Повернути контейнер: `docker start synapse` (коли порт вільний).
+
+#### 0.10.2 Файл `docker/docker-compose.yml` (VS Code)
+
+```yaml
+name: mxflow
+
+services:
+  synapse:
+    image: matrixdotorg/synapse:v1.167.1
+    restart: unless-stopped
+    environment:
+      SYNAPSE_SERVER_NAME: localhost
+      SYNAPSE_REPORT_STATS: "no"
+    ports:
+      - "127.0.0.1:8008:8008"
+    volumes:
+      - synapse-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8008/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  element:
+    image: vectorim/element-web:v1.12.38
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./element-config.json:/app/config.json:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+
+volumes:
+  synapse-data:
+```
+
+| Рядок | Навіщо |
+| :--- | :--- |
+| `name: mxflow` | Назва проєкту Compose, префікс для контейнерів і томів |
+| `image: ...:v1.167.1` | Точна версія образу. З `latest` стенд міг би несподівано змінитися |
+| `SYNAPSE_SERVER_NAME` | Ім'я сервера: адреси матимуть вигляд `@bot:localhost` |
+| `SYNAPSE_REPORT_STATS: "no"` | Не надсилати статистику розробникам Synapse |
+| `127.0.0.1:8008:8008` | Порт комп'ютера → порт контейнера. `127.0.0.1` закриває доступ з інших пристроїв |
+| `synapse-data:/data` | Named volume: дані зберігаються окремо й переживають видалення контейнера |
+| `healthcheck` | Кожні 10 с перевіряє, чи сервер справді відповідає |
+| `./element-config.json:...:ro` | Підставляє наш файл у контейнер лише для читання (read-only) |
+| `depends_on` | Element стартує, коли Synapse готовий |
+
+#### 0.10.3 Файл `docker/element-config.json` (VS Code)
+
+```json
+{
+  "default_server_config": {
+    "m.homeserver": {
+      "base_url": "http://localhost:8008",
+      "server_name": "localhost"
+    }
+  }
+}
+```
+
+Каже Element, до якого сервера підключатися. Адреса — `localhost`, бо запити надсилає ваш браузер, а не контейнер.
+
+#### 0.10.4 Запуск (термінал)
+
+```bash
+$ docker compose -f docker/docker-compose.yml run --rm synapse generate
+$ docker compose -f docker/docker-compose.yml up -d --wait
+$ docker compose -f docker/docker-compose.yml ps
+```
+
+| Команда | Дія |
+| :--- | :--- |
+| `run --rm synapse generate` | Один раз створює налаштування й ключі сервера. `--rm` прибирає тимчасовий контейнер |
+| `up -d --wait` | Запускає обидва контейнери у фоні й чекає, доки вони стануть `healthy` |
+| `ps` | Показує стан контейнерів |
+
+⚠️ Згенерований `homeserver.yaml` містить секрети. Він лежить у volume, а не в репозиторії, тому в git не потрапить.
+
+⚠️ `docker compose ... down` видаляє контейнери, але лишає дані. `down -v` видаляє **і дані**.
+
+#### 0.10.5 Користувачі (термінал)
+
+Команду виконати двічі: для себе (`viktor`) і для бота (`mxbot`):
+
+```bash
+$ docker compose -f docker/docker-compose.yml exec synapse register_new_matrix_user -c /data/homeserver.yaml http://localhost:8008
+```
+
+Вона запитає ім'я, пароль двічі (під час введення його не видно) і `Make admin`: відповідь `no`.
+
+Перевірка: відкрити <http://localhost:8080> і увійти як `viktor`.
+
+---
+
+### Крок 0.11 — Токен бота, `.env` і `.env.example`
+
+**Навіщо:** бот має входити на сервер без пароля в коді. Під час входу сервер видає:
+
+- **`access_token`** — тимчасова заміна пароля: хто його має, той діє від імені бота;
+- **`device_id`** — номер пристрою. До нього прив'язані ключі шифрування, тому він має бути **постійним**.
+
+Отже, входимо з паролем один раз, а далі використовуємо збережену пару. Новий вхід створив би новий пристрій без старих ключів.
+
+#### 0.11.1 Зберегти стенд у коміт (термінал)
+
+```bash
+$ git add .
+$ git commit -m "chore: додати Docker-стенд із Synapse та Element Web"
+```
+
+#### 0.11.2 Отримати токен (термінал)
+
+Вставити весь блок до останнього `PY` і ввести пароль `mxbot` (його не буде видно):
+
+```bash
+uv run python - <<'PY'
+import json
+import os
+from getpass import getpass
+from urllib.request import Request, urlopen
+
+HOMESERVER = "http://localhost:8008"
+body = {
+    "type": "m.login.password",
+    "identifier": {"type": "m.id.user", "user": "mxbot"},
+    "password": getpass("Пароль mxbot: "),
+    "initial_device_display_name": "mxflow bot",
+}
+request = Request(
+    f"{HOMESERVER}/_matrix/client/v3/login",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urlopen(request) as response:
+    login = json.load(response)
+
+fd = os.open(".env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with open(fd, "w", encoding="utf-8") as env:
+    env.write(f"MXFLOW_HOMESERVER={HOMESERVER}\n")
+    env.write(f"MXFLOW_USER_ID={login['user_id']}\n")
+    env.write(f"MXFLOW_DEVICE_ID={login['device_id']}\n")
+    env.write(f"MXFLOW_ACCESS_TOKEN={login['access_token']}\n")
+print("Готово: .env створено для", login["user_id"])
+PY
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `python - <<'PY' ... PY` | Виконує текст між мітками як програму, без окремого файлу |
+| `getpass` | Запитує пароль, не показуючи його й не лишаючи в історії термінала |
+| `Request`, `urlopen` | Надсилає запит на вхід до Matrix API |
+| `O_EXCL` | Не перезаписує наявний `.env`: випадковий повтор не знищить токен |
+| `0o600` | Читати файл може лише його власник |
+
+`HTTP Error 403` означає неправильний пароль. `FileExistsError` — `.env` уже існує.
+
+#### 0.11.3 Перевірити токен (термінал)
+
+```bash
+(set -a; . ./.env; curl -sS -H "Authorization: Bearer $MXFLOW_ACCESS_TOKEN" "$MXFLOW_HOMESERVER/_matrix/client/v3/account/whoami"); echo
+```
+
+Запит `whoami` питає сервер: «хто я з цим токеном?». У відповіді має бути `@mxbot:localhost`. Дужки `( )` обмежують дію змінних
+однією командою.
+
+#### 0.11.4 Файл `.env.example` (VS Code)
+
+У корені проєкту, поруч із `pyproject.toml`:
+
+```bash
+# Скопіюйте у .env і підставте свої значення. Файл .env ніколи не комітити!
+MXFLOW_HOMESERVER=http://localhost:8008
+MXFLOW_USER_ID=@mxbot:localhost
+MXFLOW_DEVICE_ID=
+MXFLOW_ACCESS_TOKEN=
+```
+
+💡 `.env` містить секрети й лишається на комп'ютері. `.env.example` — порожній зразок для git: показує, які змінні потрібні.
+
+#### 0.11.5 Перевірка й PR (термінал)
+
+```bash
+$ git check-ignore .env
+$ git status
+```
+
+Перша команда має вивести `.env` (файл ігнорується), а в `git status` його **не** має бути.
+
+```bash
+$ git add .
+$ git commit -m "docs: додати .env.example і описати стенд"
+$ git push -u origin chore/docker-stand
+$ gh pr create --base main --title "chore: Docker-стенд і зразок .env" --body "Synapse, Element Web і .env.example для локальної розробки."
 $ gh pr checks --watch
 $ gh pr merge --squash --delete-branch
 ```
