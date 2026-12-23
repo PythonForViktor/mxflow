@@ -1,0 +1,33 @@
+name: mxflow
+
+services:
+  synapse:
+    image: matrixdotorg/synapse:v1.167.1
+    restart: unless-stopped
+    environment:
+      SYNAPSE_SERVER_NAME: localhost
+      SYNAPSE_REPORT_STATS: "no"
+    ports:
+      - "127.0.0.1:8008:8008"
+    volumes:
+      - synapse-data:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "http://localhost:8008/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  element:
+    image: vectorim/element-web:v1.12.38
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./element-config.json:/app/config.json:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+
+volumes:
+  synapse-data:
