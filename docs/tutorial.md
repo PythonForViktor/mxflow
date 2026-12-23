@@ -17,6 +17,7 @@
   - [Крок 0.5 — Ініціалізація проєкту через `uv`](#крок-05--ініціалізація-проєкту-через-uv)
   - [Крок 0.6 — `.gitignore`, перший коміт і репозиторій на GitHub](#крок-06--gitignore-перший-коміт-і-репозиторій-на-github)
   - [Крок 0.7 — Залежності, `ruff`, `mypy`, `pytest` і перший Pull Request](#крок-07--залежності-ruff-mypy-pytest-і-перший-pull-request)
+  - [Крок 0.8 — CI: автоматичні перевірки на GitHub Actions](#крок-08--ci-автоматичні-перевірки-на-github-actions)
 
 ---
 
@@ -561,3 +562,113 @@ $ git pull
 
 💡 `--squash` склеює всі коміти гілки в один: у `main` одна задача дорівнює одному коміту, без проміжних виправлень.
 `--delete-branch` прибирає вже непотрібну гілку локально й на GitHub.
+
+---
+
+### Крок 0.8 — CI: автоматичні перевірки на GitHub Actions
+
+**CI (Continuous Integration)** — безперервна інтеграція: GitHub на чистій машині сам запускає перевірки для кожного PR.
+
+**Навіщо:** локально легко забути запустити `mypy` або не закомітити файл, без якого в інших нічого не працює.
+CI бере лише те, що є в репозиторії, тому такі помилки видно до злиття.
+
+#### 0.8.1 Гілка й файл
+
+```bash
+$ git switch -c ci/github-actions
+$ mkdir -p .github/workflows
+```
+
+`.github/workflows/ci.yml`:
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.14"
+            experimental: false
+          - python: "3.15"
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --all-extras
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy src tests
+      - run: uv run --no-sync pytest -m "not integration"
+```
+
+| Рядок | Навіщо |
+| :--- | :--- |
+| `on` | Запуск для кожного PR і після злиття в `main` |
+| `permissions: contents: read` | CI може лише читати код: мінімум прав |
+| `matrix` | Ті самі кроки на двох версіях Python паралельно |
+| `continue-on-error` | Збій на експериментальній 3.15 не робить увесь запуск червоним |
+| `fail-fast: false` | Збій на одній версії не скасовує іншу |
+| `timeout-minutes: 10` | Завислий тест не триматиме машину годинами |
+| `--locked` | Помилка, якщо `uv.lock` не відповідає `pyproject.toml` |
+| `--no-sync` | Оточення вже готове, повторно його не перевіряти |
+
+⚠️ У YAML відступи — це структура. Лише пробіли, жодних табуляцій.
+
+⚠️ `"3.14"` пишемо в лапках: без них YAML читає версію як число, і `3.20` перетворилося б на `3.2`.
+
+**Як читати цей файл.** GitHub шукає інструкції саме в теці `.github/workflows/`. Структура вкладена:
+
+- **workflow** — увесь файл; `on` каже, коли його запускати;
+- **job** (`checks`) — завдання на окремій чистій віртуальній машині; `matrix` створює дві його копії;
+- **step** — крок усередині job; кроки йдуть по черзі, і після першої помилки решта не виконується.
+
+Крок буває двох видів: `uses` запускає готову дію з GitHub, `run` — звичайну команду термінала.
+
+У YAML `ключ: значення` — це словник, а рядок із `- ` — елемент списку. Вкладеність задають відступи по 2 пробіли.
+`${{ matrix.python }}` — підстановка: GitHub замінить її на `3.14` або `3.15`.
+
+#### 0.8.2 Прибрати попередження pytest-asyncio
+
+У `pyproject.toml` після `asyncio_mode = "auto"` додати:
+
+```toml
+asyncio_default_fixture_loop_scope = "function"
+```
+
+**Що це означає.** Асинхронний код виконує **цикл подій** (event loop). **Фікстура** — функція, що готує дані для тесту,
+наприклад підключення до бази. Налаштування визначає, у якому циклі працюють асинхронні фікстури:
+`"function"` — в окремому циклі для кожного тесту, тож тести не впливають один на одного.
+
+Без цього рядка `pytest-asyncio` сам обирає поведінку й попереджає, що в майбутній версії вона зміниться.
+Ми фіксуємо її явно. Порядок рядків усередині секції `[tool.pytest.ini_options]` не важливий, важлива сама секція.
+
+#### 0.8.3 PR і перевірка
+
+```bash
+$ git add .
+$ git status
+$ git commit -m "ci: додати перевірки на GitHub Actions"
+$ git push -u origin ci/github-actions
+$ gh pr create --base main --title "ci: перевірки на GitHub Actions" --body "ruff, mypy і pytest на Python 3.14 та експериментально на 3.15."
+$ gh pr checks --watch
+```
+
+Якщо перевірка червона: `gh run view --log-failed` покаже лог кроку, що впав.
