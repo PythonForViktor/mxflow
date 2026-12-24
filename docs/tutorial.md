@@ -1,5 +1,7 @@
 # Самовчитель: створення фреймворку `mxflow v0.1.0` крок за кроком
 
+<!-- fmt: off -->
+
 > Цей документ пишеться паралельно з розробкою. Кожен крок містить:
 > **що** робимо, **навіщо** це потрібно, **як** саме це зробити, і **як перевірити**, що все вийшло.
 > Базовий план проєкту — у файлі `план-проєкту-mxflow-v0-1-0.md`.
@@ -665,11 +667,11 @@ $ uv sync --all-extras
 
 [tool.ruff]
 target-version = "py314"
-line-length = 100
+line-length = 120
 src = ["src", "tests"]
 ```
 
-`target-version` дозволяє радити найновіший синтаксис. `line-length` обмежує рядок 100 символами, щоб код читався без
+`target-version` дозволяє радити найновіший синтаксис. `line-length` обмежує рядок 120 символами, щоб код читався без
 прокручування вбік. `src` підказує, де лежить *наш* код: так `ruff` відрізняє власні модулі від сторонніх, коли
 впорядковує імпорти.
 
@@ -726,6 +728,26 @@ markers = ["integration: тести, яким потрібен запущени�
   не потрапив би до потрібної групи.
 - `--strict-config` — так само для помилок у самих налаштуваннях.
 - `asyncio_mode = "auto"` — дозволяє писати асинхронні тести без додаткової позначки над кожним.
+
+**Частина 5. Редактор (VS Code).** Та сама історія з літерами, схожими на латинські, є і в редакторі. VS Code обводить
+жовтою рамкою деякі українські слова в наших описах, наприклад «або». Це не помилка, а захист: зловмисник може підмінити в
+коді латинську `a` на кириличну «а», і на вигляд назва не зміниться, хоча для Python це вже інша назва.
+
+Чому рамка є в «або», а в «повідомлення» немає? VS Code дивиться на слово цілком. Якщо в ньому є хоч одна літера, яку ні
+з чим не сплутати, скажімо «д», то це звичайне українське слово. А в «або» двійника має кожна літера: «а» і «о» схожі на
+латинські, «б» — на цифру 6.
+
+Вимикати захист повністю не варто: у самому коді він корисний. Приберемо його лише в текстах у лапках, до яких належать і
+docstring. У корені проєкту створюємо теку `.vscode`, а в ній файл `settings.json`:
+
+```json
+{
+  "editor.unicodeHighlight.includeStrings": false
+}
+```
+
+Файл `.vscode/settings.json` містить налаштування редактора саме для цього проєкту, інших він не зачіпає. Секретів у ньому
+немає, тому зберігаємо його в git. Рамки зникнуть одразу після збереження файлу.
 
 #### 0.7.4 Перший код і тест
 
@@ -2133,9 +2155,7 @@ from fakes import FakeMessenger, SentMessage
 from mxflow.core.events import HandlerContext, MemberEvent, Membership, MessageEvent
 
 
-def make_context(
-    messenger: FakeMessenger, *, thread_id: str | None = None
-) -> HandlerContext[MessageEvent]:
+def make_context(messenger: FakeMessenger, *, thread_id: str | None = None) -> HandlerContext[MessageEvent]:
     """Створює контекст із типовим повідомленням."""
     event = MessageEvent(
         event_id="$event",
@@ -2162,9 +2182,7 @@ async def test_answer_keeps_room_and_thread(thread_id: str | None) -> None:
     sent_id = await make_context(messenger, thread_id=thread_id).answer("Вітаю")
 
     assert sent_id == "$sent-1"
-    assert messenger.sent == [
-        SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=thread_id)
-    ]
+    assert messenger.sent == [SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=thread_id)]
 ```
 
 Тест складається з трьох кроків, розділених порожніми рядками: підготувати, виконати, перевірити. Порівнюємо весь
@@ -2207,8 +2225,15 @@ async def test_react_targets_current_event() -> None:
 ```
 
 ⚠️ Якщо VS Code підкреслює `from fakes import ...`, а перевірки в терміналі проходять, то редактор просто не знає
-про теку `tests`: налаштування `pytest` він не читає. Відкрийте налаштування (`Ctrl+,`), знайдіть
-`python.analysis.extraPaths` і додайте `tests`.
+про теку `tests`: налаштування `pytest` він не читає. Підкажемо йому у файлі `.vscode/settings.json`, який створили в
+кроці 0.7.3. Після наявного рядка ставимо кому й додаємо другий:
+
+```json
+{
+  "editor.unicodeHighlight.includeStrings": false,
+  "python.analysis.extraPaths": ["tests"]
+}
+```
 
 #### 1.2.7 Перевірка (термінал)
 
