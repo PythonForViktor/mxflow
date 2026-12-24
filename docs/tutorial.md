@@ -729,6 +729,29 @@ markers = ["integration: тести, яким потрібен запущени�
 - `--strict-config` — так само для помилок у самих налаштуваннях.
 - `asyncio_mode = "auto"` — дозволяє писати асинхронні тести без додаткової позначки над кожним.
 
+**Файл повністю.** Точніше, уся частина `pyproject.toml`, яку ми щойно додали після залежностей:
+
+```toml
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "ANN", "ASYNC", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
+markers = ["integration: тести, яким потрібен запущений Synapse"]
+```
+
 **Частина 5. Редактор (VS Code).** Та сама історія з літерами, схожими на латинські, є і в редакторі. VS Code обводить
 жовтою рамкою деякі українські слова в наших описах, наприклад «або». Це не помилка, а захист: зловмисник може підмінити в
 коді латинську `a` на кириличну «а», і на вигляд назва не зміниться, хоча для Python це вже інша назва.
@@ -977,6 +1000,46 @@ jobs:
 
 `--locked` вимагає, щоб `uv.lock` відповідав `pyproject.toml`. Якщо ви додали бібліотеку, а `uv.lock` не закомітили, CI
 про це скаже. `--no-sync` каже не перевіряти оточення щоразу, бо ми щойно його підготували.
+
+**Файл повністю.** Якщо все вставлено правильно, файл має такий вигляд. Звірте його зі своїм:
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.14"
+            experimental: false
+          - python: "3.15"
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --all-extras
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy src tests
+      - run: uv run --no-sync pytest -m "not integration"
+```
 
 #### 0.8.2 Прибрати попередження pytest-asyncio
 
@@ -1566,6 +1629,44 @@ $ docker compose -f docker/docker-compose.yml config --quiet
 `config` читає файл і перевіряє його, нічого не запускаючи, а `--quiet` просить мовчати, якщо все гаразд. Порожній вивід
 означає, що файл правильний. Інакше Compose напише, що саме йому не сподобалося.
 
+**Файл повністю.** Якщо перевірка знайшла помилку або щось не сходиться, звірте свій `docker/docker-compose.yml` із цим текстом. Зверніть увагу на відступи:
+
+```yaml
+name: mxflow
+
+services:
+  synapse:
+    image: matrixdotorg/synapse:v1.167.1
+    restart: unless-stopped
+    environment:
+      SYNAPSE_SERVER_NAME: localhost
+      SYNAPSE_REPORT_STATS: "no"
+    ports:
+      - "127.0.0.1:8008:8008"
+    volumes:
+      - synapse-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8008/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  element:
+    image: vectorim/element-web:v1.12.38
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./element-config.json:/app/config.json:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+
+volumes:
+  synapse-data:
+```
+
 #### 0.10.3 Файл `docker/element-config.json` (VS Code)
 
 Element уміє працювати з будь-яким сервером Matrix, тому підкажемо, що наш — на цьому комп'ютері:
@@ -2038,6 +2139,82 @@ class MemberEvent(MatrixEvent):
 Навіщо `user_id`, якщо вже є `sender_id`? Бо це бувають різні люди. Коли Viktor запрошує бота, подію надсилає Viktor
 (`sender_id`), а змінюється участь бота (`user_id`). Коли ж людина входить сама, обидва поля однакові.
 
+**Файл повністю.** Якщо все вставлено правильно, файл має такий вигляд. Звірте його зі своїм:
+
+```python
+# src/mxflow/core/events.py
+"""Події Matrix у вигляді незмінних об'єктів, незалежних від транспорту."""
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class Membership(StrEnum):
+    """Стан участі користувача в кімнаті."""
+
+    INVITE = "invite"
+    JOIN = "join"
+    KNOCK = "knock"
+    LEAVE = "leave"
+    BAN = "ban"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MatrixEvent:
+    """
+    Спільні поля всіх подій.
+
+    :param event_id: Ідентифікатор події, наприклад ``$abc``.
+    :param room_id: Ідентифікатор кімнати, наприклад ``!room:localhost``.
+    :param sender_id: Хто надіслав подію, наприклад ``@viktor:localhost``.
+    :param timestamp_ms: Час відправлення в мілісекундах від 1970-01-01 UTC.
+    """
+
+    event_id: str
+    room_id: str
+    sender_id: str
+    timestamp_ms: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessageEvent(MatrixEvent):
+    """
+    Текстове повідомлення.
+
+    :param body: Текст повідомлення.
+    :param thread_id: Коренева подія треду або ``None``, якщо повідомлення поза тредом.
+    """
+
+    body: str
+    thread_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReactionEvent(MatrixEvent):
+    """
+    Реакція на іншу подію.
+
+    :param target_event_id: Подія, на яку поставили реакцію.
+    :param key: Сама реакція, зазвичай емодзі.
+    """
+
+    target_event_id: str
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MemberEvent(MatrixEvent):
+    """
+    Зміна участі користувача в кімнаті.
+
+    :param user_id: Чия участь змінилася. Може не збігатися з ``sender_id``.
+    :param membership: Новий стан участі.
+    """
+
+    user_id: str
+    membership: Membership
+```
+
 #### 1.1.4 Файл `tests/unit/core/test_events.py` (VS Code)
 
 Тепер перевіримо, що класи поводяться так, як ми задумали. Тест потрібен не лише сьогодні: якщо через місяць хтось
@@ -2108,6 +2285,52 @@ def test_event_is_immutable(field: str) -> None:
 `parametrize` запускає той самий тест двічі: з `field="body"` (власне поле) і з `field="room_id"` (успадковане).
 `setattr(event, "body", "інше")` робить те саме, що `event.body = "інше"`, але назву поля бере зі змінної. До того ж
 прямий запис `mypy` відхилив би ще до запуску, а нам треба перевірити саме поведінку під час роботи.
+
+**Файл повністю.** Якщо все вставлено правильно, файл має такий вигляд. Звірте його зі своїм:
+
+```python
+# tests/unit/core/test_events.py
+"""Перевірки подій ядра."""
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from mxflow.core.events import MatrixEvent, MessageEvent
+
+
+def make_message() -> MessageEvent:
+    """Створює типове повідомлення для тестів."""
+    return MessageEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        body="Привіт",
+    )
+
+
+def test_message_is_matrix_event() -> None:
+    """Повідомлення є подією Matrix і за замовчуванням не належить треду."""
+    event = make_message()
+
+    assert isinstance(event, MatrixEvent)
+    assert event.thread_id is None
+
+
+def test_events_are_compared_by_value() -> None:
+    """Дві події з однаковими полями рівні."""
+    assert make_message() == make_message()
+
+
+@pytest.mark.parametrize("field", ["body", "room_id"])
+def test_event_is_immutable(field: str) -> None:
+    """Поля події не можна змінити: ні власні, ні успадковані."""
+    event = make_message()
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(event, field, "інше")
+```
 
 #### 1.1.5 Перевірка (термінал)
 
@@ -2321,6 +2544,149 @@ class HandlerContext[EventT: MatrixEvent]:
 
 Тепер `await context.react("👍")` поставить реакцію саме на те повідомлення, яке зараз обробляється.
 
+**Файл повністю.** У кроках 1.1 і 1.2 ми доповнювали `src/mxflow/core/events.py` кілька разів. Ось він цілком, з подіями, контрактом і контекстом:
+
+```python
+# src/mxflow/core/events.py
+"""Події Matrix у вигляді незмінних об'єктів, незалежних від транспорту."""
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+
+class Membership(StrEnum):
+    """Стан участі користувача в кімнаті."""
+
+    INVITE = "invite"
+    JOIN = "join"
+    KNOCK = "knock"
+    LEAVE = "leave"
+    BAN = "ban"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MatrixEvent:
+    """
+    Спільні поля всіх подій.
+
+    :param event_id: Ідентифікатор події, наприклад ``$abc``.
+    :param room_id: Ідентифікатор кімнати, наприклад ``!room:localhost``.
+    :param sender_id: Хто надіслав подію, наприклад ``@viktor:localhost``.
+    :param timestamp_ms: Час відправлення в мілісекундах від 1970-01-01 UTC.
+    """
+
+    event_id: str
+    room_id: str
+    sender_id: str
+    timestamp_ms: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessageEvent(MatrixEvent):
+    """
+    Текстове повідомлення.
+
+    :param body: Текст повідомлення.
+    :param thread_id: Коренева подія треду або ``None``, якщо повідомлення поза тредом.
+    """
+
+    body: str
+    thread_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReactionEvent(MatrixEvent):
+    """
+    Реакція на іншу подію.
+
+    :param target_event_id: Подія, на яку поставили реакцію.
+    :param key: Сама реакція, зазвичай емодзі.
+    """
+
+    target_event_id: str
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MemberEvent(MatrixEvent):
+    """
+    Зміна участі користувача в кімнаті.
+
+    :param user_id: Чия участь змінилася. Може не збігатися з ``sender_id``.
+    :param membership: Новий стан участі.
+    """
+
+    user_id: str
+    membership: Membership
+
+
+class MessengerProtocol(Protocol):
+    """Що ядро вміє робити в Matrix. Реалізацію надає адаптер."""
+
+    async def send_markdown(self, room_id: str, text: str, *, thread_id: str | None = None) -> str:
+        """
+        Надсилає повідомлення.
+
+        :param room_id: Кімната, куди надіслати.
+        :param text: Текст у форматі Markdown.
+        :param thread_id: Коренева подія треду або ``None``, якщо надсилати поза тредом.
+        :return: Ідентифікатор надісланої події.
+        """
+        ...
+
+    async def edit_markdown(self, room_id: str, event_id: str, text: str) -> None:
+        """
+        Замінює текст раніше надісланого повідомлення.
+
+        :param room_id: Кімната з повідомленням.
+        :param event_id: Повідомлення, яке треба змінити.
+        :param text: Новий текст у форматі Markdown.
+        """
+        ...
+
+    async def send_reaction(self, room_id: str, event_id: str, key: str) -> None:
+        """
+        Ставить реакцію на подію.
+
+        :param room_id: Кімната з подією.
+        :param event_id: Подія, на яку поставити реакцію.
+        :param key: Сама реакція, зазвичай емодзі.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandlerContext[EventT: MatrixEvent]:
+    """
+    Усе, що отримує хендлер: подія та спосіб на неї відповісти.
+
+    :param event: Подія, яку обробляємо.
+    :param messenger: Засіб надсилання повідомлень і реакцій.
+    """
+
+    event: EventT
+    messenger: MessengerProtocol
+
+    async def answer(self, text: str) -> str:
+        """
+        Відповідає в ту саму кімнату, а якщо повідомлення було в треді, то в той самий тред.
+
+        :param text: Текст у форматі Markdown.
+        :return: Ідентифікатор надісланої події.
+        """
+        thread_id = self.event.thread_id if isinstance(self.event, MessageEvent) else None
+        return await self.messenger.send_markdown(self.event.room_id, text, thread_id=thread_id)
+
+    async def react(self, key: str) -> None:
+        """
+        Ставить реакцію на подію, яку обробляємо.
+
+        :param key: Сама реакція, зазвичай емодзі.
+        """
+        await self.messenger.send_reaction(self.event.room_id, self.event.event_id, key)
+```
+
 #### 1.2.4 Рядок у `pyproject.toml` (VS Code)
 
 Далі нам потрібен фальшивий месенджер. Він знадобиться не лише цьому тесту, а й тестам роутера, FSM і меню, тому
@@ -2402,6 +2768,46 @@ class FakeMessenger:
 
 Зверніть увагу: `MessengerProtocol` у цьому файлі навіть не згадано. Методи збігаються, і цього досить.
 
+**Файл повністю.** Якщо все вставлено правильно, файл має такий вигляд. Звірте його зі своїм:
+
+```python
+# tests/fakes.py
+"""Підставні об'єкти для тестів без мережі."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SentMessage:
+    """Запис про одне надіслане повідомлення."""
+
+    room_id: str
+    text: str
+    thread_id: str | None
+
+
+@dataclass(slots=True)
+class FakeMessenger:
+    """Замість надсилання на сервер запам'ятовує всі виклики."""
+
+    sent: list[SentMessage] = field(default_factory=list)
+    edits: list[tuple[str, str, str]] = field(default_factory=list)
+    reactions: list[tuple[str, str, str]] = field(default_factory=list)
+
+    async def send_markdown(self, room_id: str, text: str, *, thread_id: str | None = None) -> str:
+        """Запам'ятовує повідомлення й повертає його вигаданий id."""
+        self.sent.append(SentMessage(room_id=room_id, text=text, thread_id=thread_id))
+        return f"$sent-{len(self.sent)}"
+
+    async def edit_markdown(self, room_id: str, event_id: str, text: str) -> None:
+        """Запам'ятовує редагування."""
+        self.edits.append((room_id, event_id, text))
+
+    async def send_reaction(self, room_id: str, event_id: str, key: str) -> None:
+        """Запам'ятовує реакцію."""
+        self.reactions.append((room_id, event_id, key))
+```
+
 #### 1.2.6 Новий файл `tests/unit/core/test_context.py` (VS Code)
 
 Усе готове, щоб перевірити контекст. Нас цікавлять три запитання: чи йде відповідь у ту саму кімнату й тред, чи
@@ -2479,6 +2885,68 @@ async def test_answer_to_event_without_thread() -> None:
 **Частина 4. Реакція.** Перевіряємо, що контекст передав id саме поточної події:
 
 ```python
+async def test_react_targets_current_event() -> None:
+    """Реакція ставиться саме на ту подію, яку обробляємо."""
+    messenger = FakeMessenger()
+
+    await make_context(messenger).react("👍")
+
+    assert messenger.reactions == [("!room:localhost", "$event", "👍")]
+```
+
+**Файл повністю.** Якщо все вставлено правильно, файл має такий вигляд. Звірте його зі своїм:
+
+```python
+# tests/unit/core/test_context.py
+"""Перевірки контексту хендлера."""
+
+import pytest
+
+from fakes import FakeMessenger, SentMessage
+from mxflow.core.events import HandlerContext, MemberEvent, Membership, MessageEvent
+
+
+def make_context(messenger: FakeMessenger, *, thread_id: str | None = None) -> HandlerContext[MessageEvent]:
+    """Створює контекст із типовим повідомленням."""
+    event = MessageEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        body="Привіт",
+        thread_id=thread_id,
+    )
+    return HandlerContext(event=event, messenger=messenger)
+
+
+@pytest.mark.parametrize("thread_id", [None, "$thread"])
+async def test_answer_keeps_room_and_thread(thread_id: str | None) -> None:
+    """Відповідь іде в ту саму кімнату й той самий тред."""
+    messenger = FakeMessenger()
+
+    sent_id = await make_context(messenger, thread_id=thread_id).answer("Вітаю")
+
+    assert sent_id == "$sent-1"
+    assert messenger.sent == [SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=thread_id)]
+
+
+async def test_answer_to_event_without_thread() -> None:
+    """На подію, що не має треду, відповідаємо просто в кімнату."""
+    messenger = FakeMessenger()
+    event = MemberEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        user_id="@mxbot:localhost",
+        membership=Membership.JOIN,
+    )
+
+    await HandlerContext(event=event, messenger=messenger).answer("Вітаю")
+
+    assert messenger.sent == [SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=None)]
+
+
 async def test_react_targets_current_event() -> None:
     """Реакція ставиться саме на ту подію, яку обробляємо."""
     messenger = FakeMessenger()
