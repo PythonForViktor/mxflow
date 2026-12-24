@@ -21,6 +21,9 @@
   - [Крок 0.9 — Захист гілки `main`](#крок-09--захист-гілки-main)
   - [Крок 0.10 — Тестовий сервер: Synapse та Element Web у Docker](#крок-010--тестовий-сервер-synapse-та-element-web-у-docker)
   - [Крок 0.11 — Токен бота, `.env` і `.env.example`](#крок-011--токен-бота-env-і-envexample)
+- [Етап 1 — Чисте ядро `mxflow.core`](#етап-1--чисте-ядро-mxflowcore)
+  - [Крок 1.1 — Події як незмінні об'єкти](#крок-11--події-як-незмінні-обєкти)
+  - [Крок 1.2 — Контракт месенджера й контекст хендлера](#крок-12--контракт-месенджера-й-контекст-хендлера)
 
 ---
 
@@ -896,6 +899,13 @@ $ docker compose -f docker/docker-compose.yml ps
 
 ⚠️ `docker compose ... down` видаляє контейнери, але лишає дані. `down -v` видаляє **і дані**.
 
+Щодня стенд достатньо зупиняти й запускати знову:
+
+```bash
+$ docker compose -f docker/docker-compose.yml stop
+$ docker compose -f docker/docker-compose.yml start
+```
+
 #### 0.10.5 Користувачі (термінал)
 
 Команду виконати двічі: для себе (`viktor`) і для бота (`mxbot`):
@@ -1012,3 +1022,454 @@ $ gh pr create --base main --title "chore: Docker-стенд і зразок .en
 $ gh pr checks --watch
 $ gh pr merge --squash --delete-branch
 ```
+
+---
+
+## Етап 1 — Чисте ядро `mxflow.core`
+
+**Мета етапу:** описати події, фільтри, хендлери й роутер так, щоб вони нічого не знали про мережу.
+Ядро використовує **лише стандартну бібліотеку Python**.
+
+💡 **Навіщо така ізоляція.** Ядро можна тестувати без сервера за частки секунди, а бібліотеку `matrix-nio`
+згодом замінити, не чіпаючи логіку ботів.
+
+---
+
+### Крок 1.1 — Події як незмінні об'єкти
+
+**Навіщо:** сервер надсилає події як JSON. Працювати зі словниками незручно: помилку в назві ключа видно лише
+під час виконання. Тому кожен вид події описуємо класом, і `mypy` перевіряє поля заздалегідь.
+Такий клас, що лише переносить дані, називають **DTO** (Data Transfer Object).
+
+#### 1.1.1 Гілка й теки (термінал)
+
+```bash
+$ git switch main
+$ git pull
+$ git switch -c feat/core-events
+$ mkdir -p src/mxflow/core tests/unit/core
+```
+
+⚠️ `cannot pull with rebase: You have unstaged changes` означає, що у файлах є незакомічені зміни, і git не став
+завантажувати нове поверх них. Нічого не втрачено. Перевірити, чи є що завантажувати: `git fetch`, потім
+`git log --oneline HEAD..origin/main`. Порожній вивід означає, що гілка вже актуальна. Якщо коміти є, виконати
+`git pull --rebase --autostash origin main`: git тимчасово відкладе зміни, а потім поверне їх.
+
+#### 1.1.2 Файл `src/mxflow/core/__init__.py` (VS Code)
+
+Робить теку `core` пакетом Python:
+
+```python
+# src/mxflow/core/__init__.py
+"""Ядро mxflow: лише стандартна бібліотека Python."""
+```
+
+#### 1.1.3 Файл `src/mxflow/core/events.py` (VS Code)
+
+```python
+# src/mxflow/core/events.py
+"""Події Matrix у вигляді незмінних об'єктів, незалежних від транспорту."""
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class Membership(StrEnum):
+    """Стан участі користувача в кімнаті."""
+
+    INVITE = "invite"
+    JOIN = "join"
+    KNOCK = "knock"
+    LEAVE = "leave"
+    BAN = "ban"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MatrixEvent:
+    """
+    Спільні поля всіх подій.
+
+    :param event_id: Ідентифікатор події, наприклад ``$abc``.
+    :param room_id: Ідентифікатор кімнати, наприклад ``!room:localhost``.
+    :param sender_id: Хто надіслав подію, наприклад ``@viktor:localhost``.
+    :param timestamp_ms: Час відправлення в мілісекундах від 1970-01-01 UTC.
+    """
+
+    event_id: str
+    room_id: str
+    sender_id: str
+    timestamp_ms: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessageEvent(MatrixEvent):
+    """
+    Текстове повідомлення.
+
+    :param body: Текст повідомлення.
+    :param thread_id: Коренева подія треду або ``None``, якщо повідомлення поза тредом.
+    """
+
+    body: str
+    thread_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReactionEvent(MatrixEvent):
+    """
+    Реакція на іншу подію.
+
+    :param target_event_id: Подія, на яку поставили реакцію.
+    :param key: Сама реакція, зазвичай емодзі.
+    """
+
+    target_event_id: str
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MemberEvent(MatrixEvent):
+    """
+    Зміна участі користувача в кімнаті.
+
+    :param user_id: Чия участь змінилася. Може не збігатися з ``sender_id``.
+    :param membership: Новий стан участі.
+    """
+
+    user_id: str
+    membership: Membership
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `@dataclass` | Сам створює `__init__`, порівняння `==` і зрозумілий вивід об'єкта |
+| `frozen=True` | Забороняє змінювати поля: один хендлер не зіпсує подію для іншого |
+| `slots=True` | Не дає додати неоголошене поле й економить пам'ять |
+| `kw_only=True` | Поля передаються лише за назвою: три рядкові id неможливо непомітно переплутати місцями |
+| `MessageEvent(MatrixEvent)` | Успадкування: повідомлення має всі спільні поля та власні |
+| `StrEnum` | Обмежує набір значень; `Membership("join")` перетворює рядок від сервера на елемент переліку |
+| `str \| None` | Рядок або відсутність значення; `mypy` змусить перевірити `None` |
+
+💡 У `MemberEvent` є і `sender_id`, і `user_id`: якщо Viktor запрошує бота, то `sender_id` — Viktor, а `user_id` — бот.
+
+#### 1.1.4 Файл `tests/unit/core/test_events.py` (VS Code)
+
+```python
+# tests/unit/core/test_events.py
+"""Перевірки подій ядра."""
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from mxflow.core.events import MatrixEvent, MessageEvent
+
+
+def make_message() -> MessageEvent:
+    """Створює типове повідомлення для тестів."""
+    return MessageEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        body="Привіт",
+    )
+
+
+def test_message_is_matrix_event() -> None:
+    """Повідомлення є подією Matrix і за замовчуванням не належить треду."""
+    event = make_message()
+
+    assert isinstance(event, MatrixEvent)
+    assert event.thread_id is None
+
+
+def test_events_are_compared_by_value() -> None:
+    """Дві події з однаковими полями рівні."""
+    assert make_message() == make_message()
+
+
+@pytest.mark.parametrize("field", ["body", "room_id"])
+def test_event_is_immutable(field: str) -> None:
+    """Поля події не можна змінити: ні власні, ні успадковані."""
+    event = make_message()
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(event, field, "інше")
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `make_message()` | Створює подію в одному місці, щоб не повторювати поля в кожному тесті |
+| `@pytest.mark.parametrize` | Запускає один тест кілька разів із різними значеннями |
+| `pytest.raises(...)` | Тест проходить, лише якщо виникла саме ця помилка |
+| `setattr(event, field, ...)` | Те саме, що `event.body = ...`, але назва поля береться зі змінної. Прямий запис `mypy` відхилив би ще до запуску |
+
+#### 1.1.5 Перевірка (термінал)
+
+```bash
+$ uv run ruff check .
+$ uv run ruff format --check .
+$ uv run mypy src tests
+$ uv run pytest -m "not integration"
+```
+
+Очікувано: усі перевірки без помилок, `5 passed` (4 нові тести й 1 попередній).
+
+#### 1.1.6 Коміт (термінал)
+
+Зберігає готовий крок окремою точкою в історії. PR поки не створюємо: наступний крок доповнює той самий файл.
+
+```bash
+$ git add src tests docs
+$ git commit -m "feat(core): додати події Matrix як незмінні DTO"
+```
+
+---
+
+### Крок 1.2 — Контракт месенджера й контекст хендлера
+
+**Навіщо:** хендлер отримує подію і має на неї відповісти. Відповідь іде через мережу, а ядру про мережу знати
+не можна. Тому ядро описує лише **контракт**: які методи потрібні. Справжню реалізацію на `matrix-nio`
+напишемо на етапі 2, а в тестах підставимо фальшиву.
+
+```text
+хендлер → HandlerContext → MessengerProtocol ← MatrixNioAdapter (етап 2)
+                                             ← FakeMessenger (тести)
+```
+
+#### 1.2.1 Імпорт у `src/mxflow/core/events.py` (VS Code)
+
+Угорі файлу, одразу після `from enum import StrEnum`, додати рядок:
+
+```python
+from typing import Protocol
+```
+
+#### 1.2.2 Два класи в `src/mxflow/core/events.py` (VS Code)
+
+Вставити в самий кінець файлу, після `MemberEvent`, відступивши два порожні рядки:
+
+```python
+class MessengerProtocol(Protocol):
+    """Що ядро вміє робити в Matrix. Реалізацію надає адаптер."""
+
+    async def send_markdown(self, room_id: str, text: str, *, thread_id: str | None = None) -> str:
+        """
+        Надсилає повідомлення.
+
+        :param room_id: Кімната, куди надіслати.
+        :param text: Текст у форматі Markdown.
+        :param thread_id: Коренева подія треду або ``None``, якщо надсилати поза тредом.
+        :return: Ідентифікатор надісланої події.
+        """
+        ...
+
+    async def edit_markdown(self, room_id: str, event_id: str, text: str) -> None:
+        """
+        Замінює текст раніше надісланого повідомлення.
+
+        :param room_id: Кімната з повідомленням.
+        :param event_id: Повідомлення, яке треба змінити.
+        :param text: Новий текст у форматі Markdown.
+        """
+        ...
+
+    async def send_reaction(self, room_id: str, event_id: str, key: str) -> None:
+        """
+        Ставить реакцію на подію.
+
+        :param room_id: Кімната з подією.
+        :param event_id: Подія, на яку поставити реакцію.
+        :param key: Сама реакція, зазвичай емодзі.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandlerContext[EventT: MatrixEvent]:
+    """
+    Усе, що отримує хендлер: подія та спосіб на неї відповісти.
+
+    :param event: Подія, яку обробляємо.
+    :param messenger: Засіб надсилання повідомлень і реакцій.
+    """
+
+    event: EventT
+    messenger: MessengerProtocol
+
+    async def answer(self, text: str) -> str:
+        """
+        Відповідає в ту саму кімнату, а якщо повідомлення було в треді, то в той самий тред.
+
+        :param text: Текст у форматі Markdown.
+        :return: Ідентифікатор надісланої події.
+        """
+        thread_id = self.event.thread_id if isinstance(self.event, MessageEvent) else None
+        return await self.messenger.send_markdown(self.event.room_id, text, thread_id=thread_id)
+
+    async def react(self, key: str) -> None:
+        """
+        Ставить реакцію на подію, яку обробляємо.
+
+        :param key: Сама реакція, зазвичай емодзі.
+        """
+        await self.messenger.send_reaction(self.event.room_id, self.event.event_id, key)
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `Protocol` | Описує потрібні методи. Клас відповідає контракту, якщо має такі самі методи; успадковувати нічого не треба |
+| `...` у тілі методу | Реалізації тут немає навмисно, є лише сигнатура |
+| `async def` | Надсилання чекає на мережу; поки одне чекає, бот може обробляти інше |
+| `*` перед `thread_id` | Параметр можна передати лише за назвою: `thread_id="$abc"` |
+| `-> str` у `send_markdown` | Повертає id повідомлення. Без нього повідомлення не відредагувати через `edit_markdown` |
+| `[EventT: MatrixEvent]` | Параметр типу: `HandlerContext[MessageEvent]` означає, що `event` точно має `body`. Після `:` вказано обмеження: лише події Matrix |
+| `isinstance(...)` в `answer` | `thread_id` є лише в `MessageEvent`; після перевірки `mypy` дозволяє звернутися до поля |
+
+💡 `answer` і `react` позбавляють хендлер рутини: `await context.answer("pong")` замість ручного передавання
+кімнати, треду й id події.
+
+#### 1.2.3 Рядок у `pyproject.toml` (VS Code)
+
+У розділі `[tool.pytest.ini_options]`, одразу після `testpaths = ["tests"]`:
+
+```toml
+pythonpath = ["tests"]
+```
+
+Дозволяє тестам із будь-якої вкладеної теки писати `from fakes import ...`.
+
+#### 1.2.4 Новий файл `tests/fakes.py` (VS Code)
+
+Лежить просто в `tests/`, бо знадобиться й тестам роутера, FSM і меню:
+
+```python
+# tests/fakes.py
+"""Підставні об'єкти для тестів без мережі."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SentMessage:
+    """Запис про одне надіслане повідомлення."""
+
+    room_id: str
+    text: str
+    thread_id: str | None
+
+
+@dataclass(slots=True)
+class FakeMessenger:
+    """Замість надсилання на сервер запам'ятовує всі виклики."""
+
+    sent: list[SentMessage] = field(default_factory=list)
+    edits: list[tuple[str, str, str]] = field(default_factory=list)
+    reactions: list[tuple[str, str, str]] = field(default_factory=list)
+
+    async def send_markdown(self, room_id: str, text: str, *, thread_id: str | None = None) -> str:
+        """Запам'ятовує повідомлення й повертає його вигаданий id."""
+        self.sent.append(SentMessage(room_id=room_id, text=text, thread_id=thread_id))
+        return f"$sent-{len(self.sent)}"
+
+    async def edit_markdown(self, room_id: str, event_id: str, text: str) -> None:
+        """Запам'ятовує редагування."""
+        self.edits.append((room_id, event_id, text))
+
+    async def send_reaction(self, room_id: str, event_id: str, key: str) -> None:
+        """Запам'ятовує реакцію."""
+        self.reactions.append((room_id, event_id, key))
+```
+
+| Частина | Навіщо |
+| :--- | :--- |
+| `FakeMessenger` без `Protocol` у дужках | Відповідність контракту `mypy` перевіряє сам, коли об'єкт передають у `HandlerContext` |
+| `field(default_factory=list)` | Кожен об'єкт отримує власний порожній список. Запис `= []` `dataclass` відхиляє, бо список був би спільним |
+| `slots=True` без `frozen` | Об'єкт накопичує записи; незмінним він бути не мусить |
+
+#### 1.2.5 Новий файл `tests/unit/core/test_context.py` (VS Code)
+
+```python
+# tests/unit/core/test_context.py
+"""Перевірки контексту хендлера."""
+
+import pytest
+
+from fakes import FakeMessenger, SentMessage
+from mxflow.core.events import HandlerContext, MemberEvent, Membership, MessageEvent
+
+
+def make_context(
+    messenger: FakeMessenger, *, thread_id: str | None = None
+) -> HandlerContext[MessageEvent]:
+    """Створює контекст із типовим повідомленням."""
+    event = MessageEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        body="Привіт",
+        thread_id=thread_id,
+    )
+    return HandlerContext(event=event, messenger=messenger)
+
+
+@pytest.mark.parametrize("thread_id", [None, "$thread"])
+async def test_answer_keeps_room_and_thread(thread_id: str | None) -> None:
+    """Відповідь іде в ту саму кімнату й той самий тред."""
+    messenger = FakeMessenger()
+
+    sent_id = await make_context(messenger, thread_id=thread_id).answer("Вітаю")
+
+    assert sent_id == "$sent-1"
+    assert messenger.sent == [
+        SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=thread_id)
+    ]
+
+
+async def test_answer_to_event_without_thread() -> None:
+    """На подію, що не має треду, відповідаємо просто в кімнату."""
+    messenger = FakeMessenger()
+    event = MemberEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        user_id="@mxbot:localhost",
+        membership=Membership.JOIN,
+    )
+
+    await HandlerContext(event=event, messenger=messenger).answer("Вітаю")
+
+    assert messenger.sent == [SentMessage(room_id="!room:localhost", text="Вітаю", thread_id=None)]
+
+
+async def test_react_targets_current_event() -> None:
+    """Реакція ставиться саме на ту подію, яку обробляємо."""
+    messenger = FakeMessenger()
+
+    await make_context(messenger).react("👍")
+
+    assert messenger.reactions == [("!room:localhost", "$event", "👍")]
+```
+
+💡 Тести мають `async def` без жодних позначок: їх запускає `pytest-asyncio` завдяки `asyncio_mode = "auto"`.
+
+⚠️ Якщо VS Code підкреслює `from fakes import ...`, а перевірки в терміналі проходять, то редактор просто не знає
+про теку `tests`. Відкрити налаштування (`Ctrl+,`), знайти `python.analysis.extraPaths` і додати `tests`.
+
+#### 1.2.6 Перевірка (термінал)
+
+```bash
+$ uv run ruff check .
+$ uv run ruff format --check .
+$ uv run mypy src tests
+$ uv run pytest -m "not integration"
+```
+
+Очікувано: усі перевірки без помилок, `9 passed` (4 нові тести й 5 попередніх).
+
+**Дослід.** У `tests/fakes.py` тимчасово перейменувати `send_reaction` на `send_react` і запустити
+`uv run mypy src tests`. З'явиться помилка `"FakeMessenger" is missing following "MessengerProtocol" protocol member`:
+контракт порушено, і це видно ще до запуску. Потім повернути назву.
