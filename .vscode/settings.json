@@ -1,3 +1,4 @@
 {
-    "editor.unicodeHighlight.includeStrings": false
+    "editor.unicodeHighlight.includeStrings": false,
+    "python.analysis.extraPaths": ["tests"]
 }
