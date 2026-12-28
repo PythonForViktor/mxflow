@@ -1,7 +1,9 @@
 # src/mxflow/core/routing.py
-"""Маршрутизація подій: фільтри, хендлери й роутер."""
+"""Маршрутизація подій: фільтри, хендлери, middleware й роутер."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Protocol
 
 from mxflow.core.events import HandlerContext, MatrixEvent, MessengerProtocol
@@ -69,12 +71,33 @@ class Route(Protocol):
         ...
 
 
+type NextCall = Callable[[MatrixEvent, MessengerProtocol], Awaitable[bool]]
+
+
+class BaseMiddleware(ABC):
+    """Обгортка навколо роутера: виконує код до та після обробки події."""
+
+    @abstractmethod
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Обробляє подію на шляху до хендлерів.
+
+        Щоб пропустити подію далі, треба викликати ``call_next`` і повернути його результат.
+
+        :param call_next: Наступна ланка: інша middleware або самі хендлери.
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено й далі її пропонувати не треба.
+        """
+
+
 class Router:
-    """Пропонує подію хендлерам по черзі й зупиняється на першому, що спрацював."""
+    """Проводить подію крізь middleware й віддає першому, хто її прийме: хендлеру або вкладеному роутеру."""
 
     def __init__(self) -> None:
-        """Створює роутер без хендлерів."""
+        """Створює порожній роутер."""
         self._routes: list[Route] = []
+        self._middlewares: list[BaseMiddleware] = []
 
     def add_handler(self, handler: Route) -> None:
         """
@@ -84,13 +107,42 @@ class Router:
         """
         self._routes.append(handler)
 
+    def include_router(self, router: Router) -> None:
+        """
+        Додає вкладений роутер у кінець тієї самої черги.
+
+        :param router: Роутер зі своїми хендлерами й middleware.
+        """
+        self._routes.append(router)
+
+    def add_middleware(self, middleware: BaseMiddleware) -> None:
+        """
+        Додає middleware. Перша додана стоїть зовні, остання — найближче до хендлерів.
+
+        :param middleware: Обгортка для всіх подій цього роутера.
+        """
+        self._middlewares.append(middleware)
+
     async def dispatch(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
         """
-        Віддає подію першому хендлеру, який її прийме.
+        Проводить подію крізь усі middleware до хендлерів.
 
         :param event: Будь-яка подія Matrix.
         :param messenger: Засіб надсилання повідомлень і реакцій.
         :return: ``True``, якщо подію оброблено, ``False``, якщо вона нікому не підійшла.
+        """
+        call_next: NextCall = self._dispatch_to_routes
+        for middleware in reversed(self._middlewares):
+            call_next = partial(middleware.process, call_next)
+        return await call_next(event, messenger)
+
+    async def _dispatch_to_routes(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Віддає подію першому, хто її прийме.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено.
         """
         for route in self._routes:
             if await route.dispatch(event, messenger):

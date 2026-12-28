@@ -1,9 +1,9 @@
 # tests/unit/core/test_routing.py
-"""Перевірки хендлерів і роутера."""
+"""Перевірки хендлерів, middleware й роутера."""
 
 from fakes import FakeMessenger
-from mxflow.core.events import HandlerContext, MatrixEvent, MemberEvent, Membership, MessageEvent
-from mxflow.core.routing import BaseFilter, BaseHandler, Router
+from mxflow.core.events import HandlerContext, MatrixEvent, MemberEvent, Membership, MessageEvent, MessengerProtocol
+from mxflow.core.routing import BaseFilter, BaseHandler, BaseMiddleware, NextCall, Router
 
 
 class BodyFilter(BaseFilter[MessageEvent]):
@@ -43,6 +43,27 @@ class EchoHandler(BaseHandler[MessageEvent]):
 
     async def handle(self, context: HandlerContext[MessageEvent]) -> None:
         await context.answer(context.event.body)
+
+
+class RecordingMiddleware(BaseMiddleware):
+    """Записує в журнал, коли подія зайшла й коли вийшла."""
+
+    def __init__(self, name: str, journal: list[str]) -> None:
+        self._name = name
+        self._journal = journal
+
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        self._journal.append(f"{self._name}: до")
+        handled = await call_next(event, messenger)
+        self._journal.append(f"{self._name}: після")
+        return handled
+
+
+class BlockingMiddleware(BaseMiddleware):
+    """Не пропускає далі жодної події."""
+
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        return True
 
 
 def make_message(body: str, *, sender_id: str = "@viktor:localhost") -> MessageEvent:
@@ -108,3 +129,63 @@ async def test_handler_ignores_other_event_types() -> None:
     assert not await router.dispatch(event, messenger)
 
     assert messenger.sent == []
+
+
+async def test_middlewares_run_in_order() -> None:
+    """Перша додана middleware починає першою, а закінчує останньою."""
+    messenger = FakeMessenger()
+    journal: list[str] = []
+    router = Router()
+    router.add_middleware(RecordingMiddleware("зовнішня", journal))
+    router.add_middleware(RecordingMiddleware("внутрішня", journal))
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert journal == ["зовнішня: до", "внутрішня: до", "внутрішня: після", "зовнішня: після"]
+    assert [message.text for message in messenger.sent] == ["Привіт"]
+
+
+async def test_middleware_can_stop_event() -> None:
+    """Якщо middleware не викликала наступну ланку, хендлер події не бачить."""
+    messenger = FakeMessenger()
+    router = Router()
+    router.add_middleware(BlockingMiddleware())
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert messenger.sent == []
+
+
+async def test_nested_router_stops_after_first_match() -> None:
+    """Якщо спрацював вкладений роутер, наступні хендлери мовчать."""
+    messenger = FakeMessenger()
+    commands = Router()
+    commands.add_handler(PingHandler())
+    router = Router()
+    router.include_router(commands)
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("!ping"), messenger)
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert [message.text for message in messenger.sent] == ["pong", "Привіт"]
+
+
+async def test_nested_middleware_wraps_only_its_router() -> None:
+    """Middleware вкладеного роутера не бачить подій, які перехопили раніше."""
+    messenger = FakeMessenger()
+    journal: list[str] = []
+    nested = Router()
+    nested.add_middleware(RecordingMiddleware("вкладена", journal))
+    nested.add_handler(EchoHandler())
+    router = Router()
+    router.add_handler(PingHandler())
+    router.include_router(nested)
+
+    assert await router.dispatch(make_message("!ping"), messenger)
+    assert journal == []
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+    assert journal == ["вкладена: до", "вкладена: після"]

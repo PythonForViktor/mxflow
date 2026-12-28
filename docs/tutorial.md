@@ -28,6 +28,7 @@
   - [Крок 1.1 — Події як незмінні об'єкти](#крок-11--події-як-незмінні-обєкти)
   - [Крок 1.2 — Контракт месенджера й контекст хендлера](#крок-12--контракт-месенджера-й-контекст-хендлера)
   - [Крок 1.3 — Фільтри, хендлери й роутер](#крок-13--фільтри-хендлери-й-роутер)
+  - [Крок 1.4 — Middleware і вкладені роутери](#крок-14--middleware-і-вкладені-роутери)
 
 ---
 
@@ -1937,6 +1938,9 @@ $ gh pr merge --squash --delete-branch
 Цей розділ — довідник. Коду для проєкту тут немає: усі приклади навчальні, вставляти їх у файли не треба. Можна
 прочитати все одразу, а можна перейти до кроку 1.1 і повертатися сюди, коли трапиться незнайоме слово.
 
+Коротка шпаргалка з термінів `mxflow` і схема зв'язків між ними — в окремому файлі [`glossary.md`](glossary.md). Зручно тримати його
+відкритим поруч.
+
 Спочатку йдуть інструменти самого Python, потім частини `mxflow`, які з них зроблено:
 
 - Python: [type hints](#type-hints), [декоратор](#декоратор), [`self`](#self), [`__init__`](#__init__),
@@ -1944,8 +1948,8 @@ $ gh pr merge --squash --delete-branch
   [`tuple`](#tuple), [`isinstance`](#isinstance), [`async` та `await`](#async-та-await), [`Protocol`](#protocol),
   [`ABC` та `abstractmethod`](#abc-та-abstractmethod), [generic](#generic);
 - `mxflow`: [хендлер](#хендлер), [`event_type`](#event_type), [`dispatch` та `Route`](#dispatch-та-route),
-  [`self._routes`](#self_routes), [`MessengerProtocol`](#messengerprotocol), [контекст хендлера](#контекст-хендлера),
-  [`FakeMessenger`](#fakemessenger).
+  [`self._routes`](#self_routes), [middleware](#middleware), [`MessengerProtocol`](#messengerprotocol),
+  [контекст хендлера](#контекст-хендлера), [`FakeMessenger`](#fakemessenger).
 
 #### Type hints
 
@@ -2733,6 +2737,111 @@ for route in self._routes:    # dispatch: пройти чергою від по�
 ⚠️ Список створюємо в `__init__`, а не просто в тілі класу. `__init__` виконується для кожного нового об'єкта, тому
 кожен роутер має власну чергу. Рядок `_routes = []` у тілі класу виконався б один раз, і всі роутери ділили б один
 список: хендлер, доданий в один, з'явився б і в решті.
+
+#### Middleware
+
+**Middleware** (англ. «те, що посередині») — код, який стоїть між роутером і хендлерами та виконується для кожної події,
+що проходить крізь роутер. Уявіть охоронця на вході в офіс. Хоч би до кого йшов відвідувач, охоронець записує, коли той
+зайшов, пропускає його, а потім записує, коли той вийшов. Працівникам не треба вести цей журнал самим.
+
+**Навіщо.** Без middleware спільний код довелося б повторювати в кожному хендлері:
+
+```py
+class PingHandler(BaseHandler[MessageEvent]):
+    async def handle(self, context: HandlerContext[MessageEvent]) -> None:
+        started = time.perf_counter()              # це не про ping
+        await context.answer("pong")               # а оце — справжня робота
+        print(time.perf_counter() - started)       # і це не про ping
+```
+
+З middleware ці рядки пишемо один раз, а в хендлері лишається тільки `answer("pong")`:
+
+```py
+class TimingMiddleware(BaseMiddleware):
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        started = time.perf_counter()                 # 1. до: запам'ятали час
+        handled = await call_next(event, messenger)   # 2. пропустили подію далі й чекаємо
+        print(time.perf_counter() - started)          # 3. після: порахували, скільки минуло
+        return handled                                # 4. передали відповідь назад
+```
+
+**`call_next`** — двері, які охороняє middleware. Викликати його означає відчинити двері й зачекати, доки подію оброблять.
+Що за дверима, middleware не знає: там може бути ще одна middleware або вже хендлери. Відповідь `handled` та сама, що в
+[`dispatch`](#dispatch-та-route): `True` — обробили, `False` — нікому не підійшло.
+
+Отже, middleware може:
+
+- зробити щось **до** хендлера, наприклад записати, що подія прийшла;
+- зробити щось **після** нього, наприклад порахувати час;
+- **не відчинити двері**, тобто не викликати `call_next`. Тоді хендлер події не побачить;
+- **перехопити помилку** хендлера, якщо взяти `call_next` у `try ... except`.
+
+**Коли їх кілька.** Вони вкладені одна в одну, як конверти: останнім закриваємо зовнішній, і його ж першим відкриває
+отримувач. Простежмо за `!ping`, якщо спершу додали «Журнал», а потім «Таймер»:
+
+```text
+Журнал: до
+  Таймер: до
+    PingHandler → pong
+  Таймер: після
+Журнал: після
+```
+
+«Журнал» почав першим, а закінчив останнім, бо весь цей час чекав на свій `call_next`.
+
+**Чим це відрізняється від фільтра й хендлера:**
+
+| Хто | На яке запитання відповідає | Кого стосується |
+| :--- | :--- | :--- |
+| Фільтр | Чи підходить ця подія? | Одного хендлера |
+| Хендлер | Що зробити з подією? | Подій, які пройшли фільтри |
+| Middleware | Що зробити навколо обробки? | Усіх подій свого роутера |
+
+Просте правило: якщо код потрібен одній команді, йому місце в хендлері. Якщо той самий код хочеться скопіювати в кожен
+хендлер, це middleware.
+
+На етапі 3 так з'являться дві справжні: `LoggingMiddleware` вестиме журнал, а `ErrorBoundaryMiddleware` ловитиме помилки,
+щоб одна зламана команда не зупинила бота. Основу для них пишемо в кроці 1.4.
+
+**Що буде, якщо не викликати `call_next`?** Нехай middleware просто повертає `True`:
+
+```py
+class BlockingMiddleware(BaseMiddleware):
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        return True
+```
+
+Користувач напише `!ping` і не побачить нічого: ні `pong`, ні повідомлення про помилку. Ось чому:
+
+1. Роутер передає подію middleware.
+2. Middleware не викликає `call_next`, тобто не відчиняє двері.
+3. `PingHandler` стоїть за дверима й навіть не дізнається про подію, тому `answer("pong")` не виконається.
+4. Роутер отримує `True` і вважає, що подію оброблено.
+
+Отже, `True` не означає «користувачу відповіли». Воно означає «з подією покінчено, більше нікому її не пропонуйте».
+Різницю з `False` видно, коли така middleware стоїть на вкладеному роутері, а після нього в головному є `EchoHandler`:
+
+| Middleware повернула | Що зробить головний роутер | Що побачить користувач |
+| :--- | :--- | :--- |
+| `True` | Зупиниться | Нічого |
+| `False` | Запропонує подію `EchoHandler` | `!ping`, бо ехо повторить текст |
+
+Якщо роутер один, користувач в обох випадках не побачить нічого: далі питати нема кого.
+
+Навмисно це роблять, наприклад, щоб ігнорувати заблокованого користувача:
+
+```py
+async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+    if event.sender_id == "@spammer:localhost":
+        return True                           # двері зачинені, бот мовчить
+    return await call_next(event, messenger)  # решту пропускаємо
+```
+
+⚠️ Якщо забути `call_next` випадково, бот мовчатиме без жодної помилки. Тож коли він раптом перестав відповідати,
+перевірте, чи всі middleware викликають `call_next`.
+
+⚠️ Дві типові помилки. Забули `await` перед `call_next` — обробка навіть не почнеться. Забули `return handled` — роутер
+вирішить, що подію ніхто не обробив, і запропонує її ще комусь.
 
 #### `MessengerProtocol`
 
@@ -4444,3 +4553,602 @@ $ git push -u origin feat/core-routing
 
 `-u origin feat/core-routing` потрібен, бо гілка нова й на GitHub її ще немає. PR поки не створюємо: у наступному
 кроці доповнимо цей самий файл.
+
+---
+
+### Крок 1.4 — Middleware і вкладені роутери
+
+**Що отримаємо:** роутер, який уміє виконувати спільний код навколо кожної події та складатися з менших роутерів.
+
+**З якої проблеми починаємо.** Роутер із кроку 1.3 працює, але коли бот підросте, з'являться дві незручності.
+
+*Перша — однаковий код у кожному хендлері.* Припустімо, ми хочемо записувати в журнал, скільки часу обробляли подію.
+Без спеціального місця для цього доведеться додати ті самі рядки в кожен `handle`, а в новому хендлері їх легко забути.
+Для такого спільного коду існує **middleware** (читається «мідлвер»): обгортка, крізь яку подія проходить дорогою до
+хендлера й назад. Докладніше, з прикладами: [middleware](#middleware).
+
+*Друга — один довгий список.* Двадцять хендлерів в одному роутері важко читати. Краще мати окремий роутер для команд,
+окремий для реакцій, а потім зібрати їх в один головний. Це **вкладені роутери**.
+
+Middleware зручно уявляти як шари цибулі. Подія проходить їх зовні всередину, а результат повертається у зворотному
+порядку:
+
+```text
+подія → [зовнішня: до → [внутрішня: до → хендлери → внутрішня: після] → зовнішня: після] → результат
+```
+
+Чим middleware відрізняється від фільтра? Фільтр належить одному хендлеру й лише відповідає «так» чи «ні». Middleware
+стосується всього роутера й може виконати код і **до**, і **після** обробки.
+
+#### 1.4.1 Підготовка (термінал)
+
+Нова гілка не потрібна: продовжуємо `feat/core-routing`, бо доповнюємо той самий файл. Переконаймося, що ми саме на ній
+і маємо все з GitHub:
+
+```bash
+$ cd ~/projects/mxflow
+$ git switch feat/core-routing
+$ git pull
+$ uv sync --all-extras
+$ uv run pytest -m "not integration"
+```
+
+Очікувано `13 passed`. Якщо число інше, ви, найімовірніше, на іншій гілці: `git branch` позначає поточну зірочкою.
+
+⚠️ Якщо `git pull` відповів `cannot pull with rebase: You have unstaged changes`, нічого не зламалося. У вас є
+незбережені в git зміни, наприклад у самовчителі, і git відмовляється їх чіпати. Попросіть його тимчасово відкласти
+зміни, завантажити нове й повернути їх на місце:
+
+```bash
+$ git pull --autostash
+```
+
+`--all-extras` встановлює ще й додаткові залежності (у нас це `pydantic`). Без цього слова `uv sync` їх прибере.
+
+#### 1.4.2 Доповнюємо `src/mxflow/core/routing.py` (VS Code)
+
+**Частина 1. Початок файлу.** Замінюємо все, що стоїть до `class BaseFilter`:
+
+```python
+# src/mxflow/core/routing.py
+"""Маршрутизація подій: фільтри, хендлери, middleware й роутер."""
+
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import Protocol
+
+from mxflow.core.events import HandlerContext, MatrixEvent, MessengerProtocol
+```
+
+Додалося два імпорти:
+
+- `Callable` і `Awaitable` — типи для опису функцій: «те, що можна викликати» і «те, що можна чекати через `await`»;
+- `partial` — інструмент, який наперед підставляє у функцію частину аргументів. Він знадобиться в частині 5.
+
+**Частина 2. Назва для «наступної ланки».** Вставляємо після класу `Route`, перед `class Router`:
+
+```python
+type NextCall = Callable[[MatrixEvent, MessengerProtocol], Awaitable[bool]]
+```
+
+Middleware має вміти сказати «передай подію далі». Що саме стоїть далі, вона не знає: це може бути інша middleware
+або самі хендлери. Тому вона просто отримує функцію, яку треба викликати, а цей рядок описує, як та функція виглядає.
+Читаємо зліва направо: приймає подію та месенджер, а після `await` дає `bool`. Впізнаєте? Це ті самі аргументи й
+результат, що в `dispatch`.
+
+Слово `type` дає довгому типу коротку назву. Це лише псевдонім: нового класу не з'являється, просто далі пишемо
+`NextCall` замість усього виразу.
+
+**Частина 3. Основа для middleware.** Одразу після `NextCall`, відступивши два порожні рядки:
+
+```python
+class BaseMiddleware(ABC):
+    """Обгортка навколо роутера: виконує код до та після обробки події."""
+
+    @abstractmethod
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Обробляє подію на шляху до хендлерів.
+
+        Щоб пропустити подію далі, треба викликати ``call_next`` і повернути його результат.
+
+        :param call_next: Наступна ланка: інша middleware або самі хендлери.
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено й далі її пропонувати не треба.
+        """
+```
+
+Прийом знайомий із `BaseFilter`: абстрактний клас, у якому нащадок мусить написати один метод. Ось як виглядатиме
+найпростіша middleware (це приклад, у файл його не вставляємо):
+
+```python
+class PrintMiddleware(BaseMiddleware):
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        print("подія прийшла")
+        handled = await call_next(event, messenger)
+        print("подію оброблено")
+        return handled
+```
+
+Рядок з `call_next` ділить метод навпіл: усе вище виконується до хендлерів, усе нижче — після них. Результат зберігаємо
+в `handled` і чесно повертаємо, щоб роутер знав, чи хтось обробив подію.
+
+Middleware може й **не** викликати `call_next`. Тоді подія до хендлерів не дійде. Так можна, наприклад, ігнорувати
+заблокованих користувачів. Що повернути в такому разі?
+
+- `True` — «з подією покінчено, більше нікому її не пропонуйте»;
+- `False` — «тут не обробили», і зовнішній роутер запропонує подію наступному у своїй черзі.
+
+⚠️ Типова помилка — забути `return handled`. Тоді метод поверне `None`, а це для `if` те саме, що `False`: роутер вирішить,
+що подію ніхто не обробив, і бот може відповісти двічі. На щастя, про це попередить `mypy`: `Missing return statement`.
+
+**Частина 4. Роутер: що він зберігає.** Тепер змінюємо клас `Router`. Його початок, разом з `add_handler`, набуває такого
+вигляду:
+
+```python
+class Router:
+    """Проводить подію крізь middleware й віддає першому, хто її прийме: хендлеру або вкладеному роутеру."""
+
+    def __init__(self) -> None:
+        """Створює порожній роутер."""
+        self._routes: list[Route] = []
+        self._middlewares: list[BaseMiddleware] = []
+
+    def add_handler(self, handler: Route) -> None:
+        """
+        Додає хендлер у кінець черги.
+
+        :param handler: Хендлер, якому пропонуватимемо події.
+        """
+        self._routes.append(handler)
+
+    def include_router(self, router: Router) -> None:
+        """
+        Додає вкладений роутер у кінець тієї самої черги.
+
+        :param router: Роутер зі своїми хендлерами й middleware.
+        """
+        self._routes.append(router)
+
+    def add_middleware(self, middleware: BaseMiddleware) -> None:
+        """
+        Додає middleware. Перша додана стоїть зовні, остання — найближче до хендлерів.
+
+        :param middleware: Обгортка для всіх подій цього роутера.
+        """
+        self._middlewares.append(middleware)
+```
+
+- `self._middlewares` — другий список, поруч із чергою хендлерів. У ньому лежать обгортки.
+- `include_router` кладе вкладений роутер у **ту саму** чергу `_routes`, де лежать хендлери. Чому це можливо? Черга приймає
+  все, що відповідає контракту `Route`, тобто має метод `dispatch`. А в роутера він є. Саме заради цього в кроці 1.3 ми й
+  описали `Route` окремо.
+- `add_middleware` додає обгортку. Порядок важливий: хто доданий першим, той стоїть зовні.
+
+Спільна черга означає, що хендлери й вкладені роутери отримують подію в тому порядку, у якому їх додали.
+
+⚠️ Не додавайте роутер у самого себе (`router.include_router(router)`), навіть через посередника: подія ходитиме по колу,
+доки Python не зупинить програму з `RecursionError`.
+
+**Частина 5. Роутер: шлях події.** Старий метод `dispatch` замінюємо двома новими:
+
+```python
+    async def dispatch(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Проводить подію крізь усі middleware до хендлерів.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено, ``False``, якщо вона нікому не підійшла.
+        """
+        call_next: NextCall = self._dispatch_to_routes
+        for middleware in reversed(self._middlewares):
+            call_next = partial(middleware.process, call_next)
+        return await call_next(event, messenger)
+
+    async def _dispatch_to_routes(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Віддає подію першому, хто її прийме.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено.
+        """
+        for route in self._routes:
+            if await route.dispatch(event, messenger):
+                return True
+        return False
+```
+
+Почнемо з другого методу. `_dispatch_to_routes` — це колишній `dispatch`, цикл у ньому той самий. Ми лише дали йому іншу
+назву, бо тепер це не весь шлях, а його серцевина. Підкреслення на початку, як і в `_routes`, означає «внутрішнє».
+
+Новий `dispatch` загортає серцевину в шари. Простежмо за ним на двох middleware, доданих у порядку `A`, `B`:
+
+1. На початку `call_next` — це самі хендлери.
+2. `reversed` дає список із кінця, тому першою беремо `B`. Після цього `call_next` означає «`B`, а за нею хендлери».
+3. Далі `A`. Тепер `call_next` — «`A`, за нею `B`, за нею хендлери».
+4. Останній рядок викликає те, що вийшло. Подія йде `A → B → хендлери`, і `A` справді зовні.
+
+Будуємо з кінця, бо кожна обгортка має знати свою наступну ланку, тож та вже мусить існувати. Якби ми прибрали `reversed`,
+порядок став би протилежним.
+
+Що робить `partial(middleware.process, call_next)`? Сам метод `process` **не викликається**. Створюється нова функція, у якої
+перший аргумент уже заповнено. Простий приклад:
+
+```python
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+add_five = partial(add, 5)
+add_five(3)  # 8, те саме, що add(5, 3)
+```
+
+Метод `process` очікує `call_next`, `event` і `messenger`. Перший аргумент ми підставили, лишилося два: подія та месенджер.
+А це точно `NextCall`. Саме тому `call_next` стоїть у `process` на першому місці.
+
+💡 Чому не `lambda`? Вона запам'ятовує не значення, а **назву** змінної, і дивиться, що в ній лежить, аж під час виклику.
+Цикл на той час уже закінчиться, і в `call_next` буде зовсім інше. Це відома пастка, **пізнє зв'язування**. `partial`
+натомість запам'ятовує самі значення одразу. Наприкінці кроку побачимо цю помилку наживо.
+
+Якщо middleware немає, цикл не виконається жодного разу, і подія піде просто до хендлерів. Тому старі тести мають
+проходити без змін.
+
+**Файл повністю.** Звірте зі своїм:
+
+```python
+# src/mxflow/core/routing.py
+"""Маршрутизація подій: фільтри, хендлери, middleware й роутер."""
+
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import Protocol
+
+from mxflow.core.events import HandlerContext, MatrixEvent, MessengerProtocol
+
+
+class BaseFilter[EventT: MatrixEvent](ABC):
+    """Умова, за якою вирішуємо, чи підходить подія хендлеру."""
+
+    @abstractmethod
+    async def check(self, event: EventT) -> bool:
+        """
+        Перевіряє подію.
+
+        :param event: Подія, яку перевіряємо.
+        :return: ``True``, якщо подія підходить.
+        """
+
+
+class BaseHandler[EventT: MatrixEvent](ABC):
+    """
+    Основа для всіх хендлерів.
+
+    Нащадок указує ``event_type``, за потреби ``filters`` і пише метод ``handle``.
+    """
+
+    event_type: type[EventT]
+    filters: tuple[BaseFilter[EventT], ...] = ()
+
+    @abstractmethod
+    async def handle(self, context: HandlerContext[EventT]) -> None:
+        """
+        Обробляє подію, яка пройшла всі перевірки.
+
+        :param context: Подія та спосіб на неї відповісти.
+        """
+
+    async def dispatch(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Обробляє подію, якщо вона підходить за типом і фільтрами.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо хендлер спрацював.
+        """
+        if not isinstance(event, self.event_type):
+            return False
+        for event_filter in self.filters:
+            if not await event_filter.check(event):
+                return False
+        await self.handle(HandlerContext(event=event, messenger=messenger))
+        return True
+
+
+class Route(Protocol):
+    """Усе, чому роутер може запропонувати подію."""
+
+    async def dispatch(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Пробує обробити подію.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено.
+        """
+        ...
+
+
+type NextCall = Callable[[MatrixEvent, MessengerProtocol], Awaitable[bool]]
+
+
+class BaseMiddleware(ABC):
+    """Обгортка навколо роутера: виконує код до та після обробки події."""
+
+    @abstractmethod
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Обробляє подію на шляху до хендлерів.
+
+        Щоб пропустити подію далі, треба викликати ``call_next`` і повернути його результат.
+
+        :param call_next: Наступна ланка: інша middleware або самі хендлери.
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено й далі її пропонувати не треба.
+        """
+
+
+class Router:
+    """Проводить подію крізь middleware й віддає першому, хто її прийме: хендлеру або вкладеному роутеру."""
+
+    def __init__(self) -> None:
+        """Створює порожній роутер."""
+        self._routes: list[Route] = []
+        self._middlewares: list[BaseMiddleware] = []
+
+    def add_handler(self, handler: Route) -> None:
+        """
+        Додає хендлер у кінець черги.
+
+        :param handler: Хендлер, якому пропонуватимемо події.
+        """
+        self._routes.append(handler)
+
+    def include_router(self, router: Router) -> None:
+        """
+        Додає вкладений роутер у кінець тієї самої черги.
+
+        :param router: Роутер зі своїми хендлерами й middleware.
+        """
+        self._routes.append(router)
+
+    def add_middleware(self, middleware: BaseMiddleware) -> None:
+        """
+        Додає middleware. Перша додана стоїть зовні, остання — найближче до хендлерів.
+
+        :param middleware: Обгортка для всіх подій цього роутера.
+        """
+        self._middlewares.append(middleware)
+
+    async def dispatch(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Проводить подію крізь усі middleware до хендлерів.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено, ``False``, якщо вона нікому не підійшла.
+        """
+        call_next: NextCall = self._dispatch_to_routes
+        for middleware in reversed(self._middlewares):
+            call_next = partial(middleware.process, call_next)
+        return await call_next(event, messenger)
+
+    async def _dispatch_to_routes(self, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        """
+        Віддає подію першому, хто її прийме.
+
+        :param event: Будь-яка подія Matrix.
+        :param messenger: Засіб надсилання повідомлень і реакцій.
+        :return: ``True``, якщо подію оброблено.
+        """
+        for route in self._routes:
+            if await route.dispatch(event, messenger):
+                return True
+        return False
+```
+
+#### 1.4.3 Доповнюємо `tests/unit/core/test_routing.py` (VS Code)
+
+Перевіримо чотири речі: порядок обгорток, зупинку події, вкладений роутер і те, що чужа middleware не втручається.
+
+**Частина 1. Початок файлу.** Замінюємо опис та імпорти, бо потрібні ще три назви:
+
+```python
+# tests/unit/core/test_routing.py
+"""Перевірки хендлерів, middleware й роутера."""
+
+from fakes import FakeMessenger
+from mxflow.core.events import HandlerContext, MatrixEvent, MemberEvent, Membership, MessageEvent, MessengerProtocol
+from mxflow.core.routing import BaseFilter, BaseHandler, BaseMiddleware, NextCall, Router
+```
+
+**Частина 2. Навчальні middleware.** Вставляємо після `EchoHandler`, перед функцією `make_message`:
+
+```python
+class RecordingMiddleware(BaseMiddleware):
+    """Записує в журнал, коли подія зайшла й коли вийшла."""
+
+    def __init__(self, name: str, journal: list[str]) -> None:
+        self._name = name
+        self._journal = journal
+
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        self._journal.append(f"{self._name}: до")
+        handled = await call_next(event, messenger)
+        self._journal.append(f"{self._name}: після")
+        return handled
+
+
+class BlockingMiddleware(BaseMiddleware):
+    """Не пропускає далі жодної події."""
+
+    async def process(self, call_next: NextCall, event: MatrixEvent, messenger: MessengerProtocol) -> bool:
+        return True
+```
+
+`RecordingMiddleware` нічого не змінює, а лише пише в список `journal`, коли подія зайшла й вийшла. Список створює тест і
+передає його кільком middleware одразу. Усі вони пишуть в один журнал, тож за ним видно справжній порядок дій.
+
+`BlockingMiddleware` не викликає `call_next` і повертає `True`: далі подія не йде.
+
+**Частина 3. Тести.** Додаємо в кінець файлу, відступивши два порожні рядки:
+
+```python
+async def test_middlewares_run_in_order() -> None:
+    """Перша додана middleware починає першою, а закінчує останньою."""
+    messenger = FakeMessenger()
+    journal: list[str] = []
+    router = Router()
+    router.add_middleware(RecordingMiddleware("зовнішня", journal))
+    router.add_middleware(RecordingMiddleware("внутрішня", journal))
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert journal == ["зовнішня: до", "внутрішня: до", "внутрішня: після", "зовнішня: після"]
+    assert [message.text for message in messenger.sent] == ["Привіт"]
+
+
+async def test_middleware_can_stop_event() -> None:
+    """Якщо middleware не викликала наступну ланку, хендлер події не бачить."""
+    messenger = FakeMessenger()
+    router = Router()
+    router.add_middleware(BlockingMiddleware())
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert messenger.sent == []
+
+
+async def test_nested_router_stops_after_first_match() -> None:
+    """Якщо спрацював вкладений роутер, наступні хендлери мовчать."""
+    messenger = FakeMessenger()
+    commands = Router()
+    commands.add_handler(PingHandler())
+    router = Router()
+    router.include_router(commands)
+    router.add_handler(EchoHandler())
+
+    assert await router.dispatch(make_message("!ping"), messenger)
+    assert await router.dispatch(make_message("Привіт"), messenger)
+
+    assert [message.text for message in messenger.sent] == ["pong", "Привіт"]
+
+
+async def test_nested_middleware_wraps_only_its_router() -> None:
+    """Middleware вкладеного роутера не бачить подій, які перехопили раніше."""
+    messenger = FakeMessenger()
+    journal: list[str] = []
+    nested = Router()
+    nested.add_middleware(RecordingMiddleware("вкладена", journal))
+    nested.add_handler(EchoHandler())
+    router = Router()
+    router.add_handler(PingHandler())
+    router.include_router(nested)
+
+    assert await router.dispatch(make_message("!ping"), messenger)
+    assert journal == []
+
+    assert await router.dispatch(make_message("Привіт"), messenger)
+    assert journal == ["вкладена: до", "вкладена: після"]
+```
+
+- `test_middlewares_run_in_order` — головний тест кроку. Журнал читається як шари цибулі: зайшли зовні всередину, вийшли
+  навпаки.
+- `test_middleware_can_stop_event` — `dispatch` повернув `True`, але повідомлень немає: подію зупинили навмисно.
+- `test_nested_router_stops_after_first_match` надсилає дві події. На `!ping` відповідає вкладений роутер, і `EchoHandler`
+  мовчить. «Привіт» вкладеному роутеру не підходить, він повертає `False`, і черга доходить до `EchoHandler`.
+- `test_nested_middleware_wraps_only_its_router` — `!ping` перехопив `PingHandler`, який стоїть раніше. До вкладеного
+  роутера подія не дійшла, тому журнал порожній.
+
+💡 Middleware вкладеного роутера спрацьовує для кожної події, яку йому **запропонували**, навіть якщо жоден його хендлер
+потім не підійшов. Тому код, потрібний для всіх подій, наприклад журнал, ставлять на головний роутер.
+
+Перевірте себе: у файлі має бути вісім тестів, чотири старі й чотири нові.
+
+#### 1.4.4 Перевірка (термінал)
+
+```bash
+$ cd ~/projects/mxflow
+$ uv run ruff check .
+$ uv run ruff format --check .
+$ uv run mypy src tests
+$ uv run pytest -m "not integration" --cov=mxflow.core
+```
+
+Очікувано: усі перевірки без помилок, `17 passed`.
+
+Нове тут `--cov=mxflow.core`: він показує **покриття**, тобто яку частину рядків ядра тести справді виконали. План вимагає
+щонайменше 95%, а в таблиці має бути 100%. Високе покриття не доводить, що помилок немає, зате низьке точно вказує на
+неперевірений код.
+
+#### 1.4.5 Дослід: пізнє зв'язування
+
+Подивімося, від чого нас рятує `partial`.
+
+1. У методі `dispatch` файлу `routing.py` тимчасово замініть рядок із `partial` на такий:
+
+   ```python
+   call_next = lambda event, messenger: middleware.process(call_next, event, messenger)
+   ```
+
+2. Запустіть `uv run pytest -m "not integration"`. Два тести впадуть із `RecursionError: maximum recursion depth exceeded`.
+3. Запустіть `uv run ruff check .`. Серед помилок буде `B023 Function definition does not bind loop variable`: `ruff` знає
+   цю пастку й попереджає про неї ще до запуску.
+4. Поверніть рядок `call_next = partial(middleware.process, call_next)` і переконайтеся, що знову `17 passed`.
+
+Що сталося? Коли `lambda` нарешті викликали, цикл уже закінчився, і назва `call_next` вказувала на неї саму. Middleware
+передавала подію далі, а «далі» виявлялася вона ж, і так без кінця.
+
+#### 1.4.6 Коміт і push (термінал)
+
+```bash
+$ git status
+$ git add src tests docs/tutorial.md docs/glossary.md
+$ git commit -m "feat(core): додати middleware і вкладені роутери"
+$ git push
+```
+
+Цього разу вказуємо самовчитель і довідник окремо, а не всю теку `docs`. Якщо відкривати її в Obsidian, там з'являється тека
+`.obsidian` з особистими налаштуваннями редактора, і в репозиторії вона не потрібна.
+
+#### 1.4.7 Pull Request (термінал)
+
+Файл `routing.py` завершено, тож переносимо гілку в `main`. Порядок той самий, що в пункті 1.2.10.
+
+**Дія 1. Переконатися, що все надіслано.**
+
+```bash
+$ git status
+$ git log --oneline origin/main..HEAD
+```
+
+Незбережених змін у `src`, `tests`, самовчителі й довіднику бути не повинно. У списку комітів мають бути роутер із кроку 1.3
+та щойно створений коміт.
+
+**Дія 2. Створити PR і дочекатися перевірок.**
+
+```bash
+$ gh pr create --base main --title "feat(core): роутер, фільтри й middleware" --body "Кроки 1.3 і 1.4: BaseFilter, BaseHandler, BaseMiddleware, Router із вкладеними роутерами й тести."
+$ gh pr checks --watch
+```
+
+Перед злиттям перегляньте на GitHub вкладку *Files changed*: чи не лишилася там `lambda` з досліду?
+
+**Дія 3. Злити й оновити `main` у себе.** Лише коли `Python 3.14` зелений:
+
+```bash
+$ gh pr merge --squash --delete-branch --subject "feat(core): роутер, фільтри й middleware"
+$ git switch main
+$ git pull --prune
+$ git log --oneline -1
+```
+
+Останній рядок має показати щойно злитий коміт. Далі — `filters.py`: справжні фільтри для команд, тексту, відправника
+й кімнати, уже в новій гілці.
