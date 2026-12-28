@@ -29,6 +29,7 @@
   - [Крок 1.2 — Контракт месенджера й контекст хендлера](#крок-12--контракт-месенджера-й-контекст-хендлера)
   - [Крок 1.3 — Фільтри, хендлери й роутер](#крок-13--фільтри-хендлери-й-роутер)
   - [Крок 1.4 — Middleware і вкладені роутери](#крок-14--middleware-і-вкладені-роутери)
+  - [Крок 1.5 — Готові фільтри: команди, текст, відправник, кімната](#крок-15--готові-фільтри-команди-текст-відправник-кімната)
 
 ---
 
@@ -2292,7 +2293,7 @@ queue.size = 5  # AttributeError: змінити не можна
 повне ім'я, час у секундах. Якщо це *дія* або вона потребує `await`, пишемо звичайний метод. Тому
 `await context.answer("pong")` — метод: він надсилає повідомлення, і дужки про це чесно нагадують.
 
-У коді етапу 1 `@property` поки не трапляється: події зберігають готові значення, а обчислювати там нічого.
+**Де це в проєкті.** У кроці 1.5 так зроблено `CommandArgs.items`: слова щоразу обчислюються з тексту аргументів.
 
 ⚠️ Якщо за звичкою поставити дужки, `queue.size()`, буде `TypeError: 'int' object is not callable`. Python спершу
 отримає число `1`, а потім спробує його викликати як функцію. `mypy` помітить це ще до запуску.
@@ -5152,3 +5153,632 @@ $ git log --oneline -1
 
 Останній рядок має показати щойно злитий коміт. Далі — `filters.py`: справжні фільтри для команд, тексту, відправника
 й кімнати, уже в новій гілці.
+
+---
+
+### Крок 1.5 — Готові фільтри: команди, текст, відправник, кімната
+
+**Що отримаємо:** файл `filters.py` із чотирма фільтрами, які можна брати готовими, і функцію, що розбирає команду на назву
+й аргументи.
+
+**З якої проблеми починаємо.** Основа `BaseFilter` вже є, але справжніх фільтрів немає: `BodyFilter` і `SenderFilter` ми
+писали просто в тесті. Кожному авторові бота довелося б робити те саме.
+
+До того ж `BodyFilter("!ping")` порівнює текст буквально. А люди пишуть по-різному:
+
+| Що написали | Чого очікують |
+| :--- | :--- |
+| `!ping` | Команда |
+| `!Ping` | Та сама команда: телефон сам поставив велику літеру |
+| `!say Привіт усім` | Команда `say` з аргументами `Привіт усім` |
+| `!pingpong` | **Інша** команда, не `ping` |
+| `! ping` або `!` | Звичайний текст |
+| `Напиши !ping` | Звичайний текст: команда має стояти на початку |
+
+Домовмося про слова. **Префікс** — знак, з якого починається команда, у нас `!`. **Аргументи** — усе, що написано після
+назви команди.
+
+#### 1.5.1 Нова гілка (термінал)
+
+Попередню гілку злито, тож починаємо нову від свіжої `main`:
+
+```bash
+$ cd ~/projects/mxflow
+$ git switch main
+$ git pull --prune --autostash
+$ git switch -c feat/core-filters
+$ uv sync --all-extras
+```
+
+`--autostash` потрібен, якщо є незбережені зміни, наприклад у самовчителі: git відкладе їх і потім поверне. На нову гілку
+вони перейдуть разом із вами.
+
+#### 1.5.2 Два рядки у `.gitignore` (VS Code)
+
+Якщо ви відкриваєте теку `docs` в Obsidian, у ній з'являється `.obsidian` з особистими налаштуваннями. Щоб git її не
+показував, додаємо в кінець `.gitignore`:
+
+```text
+
+# Особисті налаштування Obsidian
+.obsidian/
+```
+
+Якщо Obsidian не користуєтеся, рядки не завадять. Перевірка: `git status` більше не згадує `docs/.obsidian/`.
+
+#### 1.5.3 Новий файл `src/mxflow/core/filters.py` (VS Code)
+
+Створюємо файл і наповнюємо його частинами. Між класами й функціями лишаємо два порожні рядки.
+
+**Частина 1. Початок файлу.**
+
+```python
+# src/mxflow/core/filters.py
+"""Готові фільтри: за командою, текстом, відправником і кімнатою."""
+
+from dataclasses import dataclass
+
+from mxflow.core.events import MatrixEvent, MessageEvent
+from mxflow.core.routing import BaseFilter
+
+DEFAULT_PREFIX = "!"
+```
+
+Імпортуємо тільки власне ядро та стандартну бібліотеку: сторонні пакети в `mxflow.core` заборонені планом.
+
+`DEFAULT_PREFIX` — **константа**, тобто значення, яке не змінюється. Такі назви пишуть великими літерами. Знак `!`
+знадобиться у двох місцях, і якщо колись захочемо інший, виправимо один рядок.
+
+**Частина 2. Розібрана команда.**
+
+```python
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CommandArgs:
+    """
+    Розібрана команда.
+
+    :param name: Назва команди без префікса, малими літерами.
+    :param raw: Усе, що написано після назви, або порожній рядок.
+    """
+
+    name: str
+    raw: str
+
+    @property
+    def items(self) -> tuple[str, ...]:
+        """
+        Ділить аргументи на окремі слова.
+
+        :return: Слова в тому порядку, у якому їх написали.
+        """
+        return tuple(self.raw.split())
+```
+
+Це незмінний об'єкт, як і події з кроку 1.1. Для `!say Привіт усім` у ньому буде `name="say"` і `raw="Привіт усім"`.
+
+Навіщо і `raw`, і `items`? Різним командам потрібне різне:
+
+- `raw` (англ. «сирий») — текст, як його написали. Зручно для `!say`, де важлива ціла фраза;
+- `items` — окремі слова, `("Привіт", "усім")`. Зручно для `!add молоко хліб`, де кожне слово означає щось своє.
+
+Тут уперше знадобився [`@property`](#property): `items` читаємо без дужок, а слова щоразу обчислюються з `raw`. Метод
+`split()` без аргументів ділить текст за пробілами, і кілька пробілів поспіль йому не заважають.
+
+**Частина 3. Розбір тексту.** Головна функція файлу:
+
+```python
+def parse_command(body: str, *, prefix: str = DEFAULT_PREFIX) -> CommandArgs | None:
+    """
+    Розбирає текст повідомлення на назву команди й аргументи.
+
+    :param body: Текст повідомлення.
+    :param prefix: Знак, з якого починається команда.
+    :return: Розібрана команда або ``None``, якщо це звичайний текст.
+    """
+    text = body.strip()
+    if not text.startswith(prefix):
+        return None
+    command = text.removeprefix(prefix)
+    if not command or command[0].isspace():
+        return None
+    name, *rest = command.split(maxsplit=1)
+    return CommandArgs(name=name.casefold(), raw=rest[0] if rest else "")
+```
+
+Простежмо за текстом `"  !Say Привіт усім "`:
+
+| Рядок коду | Що вийшло |
+| :--- | :--- |
+| `body.strip()` прибирає пробіли з країв | `"!Say Привіт усім"` |
+| `startswith(prefix)`: чи починається з `!` | так, ідемо далі |
+| `removeprefix(prefix)` прибирає префікс | `"Say Привіт усім"` |
+| `split(maxsplit=1)` ділить **один** раз | `["Say", "Привіт усім"]` |
+| `name.casefold()` робить літери малими | `"say"` |
+
+Окремі місця:
+
+- `if not command or command[0].isspace()` відсіює самий `!` і `! ping`. Порядок важливий: якщо текст порожній, першого
+  символу немає, і `command[0]` спричинив би `IndexError`. Але `or` не дивиться праворуч, коли ліворуч уже «так».
+- `name, *rest = ...` розкладає список: перше слово йде в `name`, а все інше — у список `rest`. Зірочка означає «решта,
+  навіть якщо її немає». Для `!ping` список `rest` буде порожнім, тому далі стоїть перевірка `if rest else ""`.
+- `casefold()` схожий на `lower()`, але краще підходить для порівняння текстів різними мовами.
+
+💡 Чому `None`, а не помилка? Звичайний текст — це не збій: більшість повідомлень у кімнаті не є командами. `None` тут
+означає «команди немає», а `mypy` змусить це перевірити, перш ніж читати `name`.
+
+**Частина 4. Фільтр команд.**
+
+```python
+class CommandFilter(BaseFilter[MessageEvent]):
+    """Пропускає повідомлення з однією з указаних команд."""
+
+    def __init__(self, name: str, *aliases: str, prefix: str = DEFAULT_PREFIX) -> None:
+        """
+        Запам'ятовує назви команд.
+
+        :param name: Назва команди без префікса, наприклад ``ping``.
+        :param aliases: Інші назви тієї самої команди.
+        :param prefix: Знак, з якого починається команда.
+        """
+        self._names = frozenset(item.casefold() for item in (name, *aliases))
+        self._prefix = prefix
+
+    async def check(self, event: MessageEvent) -> bool:
+        """
+        Перевіряє, чи є повідомлення потрібною командою.
+
+        :param event: Повідомлення, яке перевіряємо.
+        :return: ``True``, якщо назва команди збіглася.
+        """
+        command = parse_command(event.body, prefix=self._prefix)
+        return command is not None and command.name in self._names
+```
+
+- `name: str, *aliases: str` — одна назва обов'язкова, а далі скільки завгодно інших. `CommandFilter("ping", "p")` спрацює
+  і на `!ping`, і на `!p`. Викликати `CommandFilter()` без жодної назви не вийде, і це добре: такий фільтр нічого б не
+  пропустив.
+- `prefix` стоїть після `*aliases`, тому його завжди пишуть з назвою: `CommandFilter("ping", prefix="/")`.
+- `frozenset` — незмінна множина. Від кортежу відрізняється тим, що не має порядку й повторів, зате відповідає на одне
+  запитання: «чи є тут таке значення?». Саме це робить `in`.
+
+Зверніть увагу, який короткий `check`. Розбирає текст `parse_command`, а фільтр лише порівнює назву. Це **принцип єдиної
+відповідальності** (SRP): кожна частина робить одну справу. Завдяки цьому розбір можна перевірити окремо, без фільтра, і
+використати ще раз у хендлері.
+
+⚠️ Назву пишемо **без** префікса: `CommandFilter("ping")`, а не `CommandFilter("!ping")`. Другий варіант помилки не дасть,
+але чекатиме на `!!ping` і мовчатиме.
+
+**Частина 5. Решта фільтрів.**
+
+```python
+class TextFilter(BaseFilter[MessageEvent]):
+    """Пропускає повідомлення, текст якого повністю збігається з одним із указаних."""
+
+    def __init__(self, text: str, *variants: str) -> None:
+        """
+        Запам'ятовує тексти. Великі й малі літери не розрізняються.
+
+        :param text: Текст, який шукаємо.
+        :param variants: Інші тексти, які теж підходять.
+        """
+        self._texts = frozenset(item.casefold() for item in (text, *variants))
+
+    async def check(self, event: MessageEvent) -> bool:
+        """
+        Перевіряє текст, не зважаючи на пробіли з країв.
+
+        :param event: Повідомлення, яке перевіряємо.
+        :return: ``True``, якщо текст збігся.
+        """
+        return event.body.strip().casefold() in self._texts
+
+
+class SenderFilter(BaseFilter[MatrixEvent]):
+    """Пропускає події лише від указаних користувачів."""
+
+    def __init__(self, sender_id: str, *others: str) -> None:
+        """
+        Запам'ятовує користувачів.
+
+        :param sender_id: Користувач, наприклад ``@viktor:localhost``.
+        :param others: Інші користувачі, які теж підходять.
+        """
+        self._sender_ids = frozenset((sender_id, *others))
+
+    async def check(self, event: MatrixEvent) -> bool:
+        """
+        Перевіряє, хто надіслав подію.
+
+        :param event: Будь-яка подія Matrix.
+        :return: ``True``, якщо відправник є в списку.
+        """
+        return event.sender_id in self._sender_ids
+
+
+class RoomFilter(BaseFilter[MatrixEvent]):
+    """Пропускає події лише з указаних кімнат."""
+
+    def __init__(self, room_id: str, *others: str) -> None:
+        """
+        Запам'ятовує кімнати.
+
+        :param room_id: Кімната, наприклад ``!room:localhost``.
+        :param others: Інші кімнати, які теж підходять.
+        """
+        self._room_ids = frozenset((room_id, *others))
+
+    async def check(self, event: MatrixEvent) -> bool:
+        """
+        Перевіряє, де сталася подія.
+
+        :param event: Будь-яка подія Matrix.
+        :return: ``True``, якщо кімната є в списку.
+        """
+        return event.room_id in self._room_ids
+```
+
+Усі три влаштовані однаково: у [`__init__`](#__init__) запам'ятали, у `check` порівняли.
+
+- `TextFilter` порівнює **весь** текст, а не шукає слово всередині. `TextFilter("так")` пропустить `Так`, але не
+  `так, звісно`. Він знадобиться, коли бот ставитиме запитання й чекатиме на конкретну відповідь.
+- `SenderFilter` і `RoomFilter` працюють із `MatrixEvent`, бо відправник і кімната є в кожної події. Тому їх можна поставити
+  і хендлеру повідомлень, і хендлеру реакцій.
+- В ідентифікаторах регістр не чіпаємо: `!Abc:localhost` і `!abc:localhost` — різні кімнати.
+
+💡 Знак `!` на початку ідентифікатора кімнати не має стосунку до префікса команд: так вирішили автори Matrix.
+
+**Кілька значень чи кілька фільтрів?** Це різні речі:
+
+- `SenderFilter("@a:localhost", "@b:localhost")` — підходить **будь-хто** з двох;
+- `filters = (CommandFilter("say"), SenderFilter("@a:localhost"))` — мають виконатися **обидві** умови.
+
+**Файл повністю.** Звірте зі своїм:
+
+```python
+# src/mxflow/core/filters.py
+"""Готові фільтри: за командою, текстом, відправником і кімнатою."""
+
+from dataclasses import dataclass
+
+from mxflow.core.events import MatrixEvent, MessageEvent
+from mxflow.core.routing import BaseFilter
+
+DEFAULT_PREFIX = "!"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CommandArgs:
+    """
+    Розібрана команда.
+
+    :param name: Назва команди без префікса, малими літерами.
+    :param raw: Усе, що написано після назви, або порожній рядок.
+    """
+
+    name: str
+    raw: str
+
+    @property
+    def items(self) -> tuple[str, ...]:
+        """
+        Ділить аргументи на окремі слова.
+
+        :return: Слова в тому порядку, у якому їх написали.
+        """
+        return tuple(self.raw.split())
+
+
+def parse_command(body: str, *, prefix: str = DEFAULT_PREFIX) -> CommandArgs | None:
+    """
+    Розбирає текст повідомлення на назву команди й аргументи.
+
+    :param body: Текст повідомлення.
+    :param prefix: Знак, з якого починається команда.
+    :return: Розібрана команда або ``None``, якщо це звичайний текст.
+    """
+    text = body.strip()
+    if not text.startswith(prefix):
+        return None
+    command = text.removeprefix(prefix)
+    if not command or command[0].isspace():
+        return None
+    name, *rest = command.split(maxsplit=1)
+    return CommandArgs(name=name.casefold(), raw=rest[0] if rest else "")
+
+
+class CommandFilter(BaseFilter[MessageEvent]):
+    """Пропускає повідомлення з однією з указаних команд."""
+
+    def __init__(self, name: str, *aliases: str, prefix: str = DEFAULT_PREFIX) -> None:
+        """
+        Запам'ятовує назви команд.
+
+        :param name: Назва команди без префікса, наприклад ``ping``.
+        :param aliases: Інші назви тієї самої команди.
+        :param prefix: Знак, з якого починається команда.
+        """
+        self._names = frozenset(item.casefold() for item in (name, *aliases))
+        self._prefix = prefix
+
+    async def check(self, event: MessageEvent) -> bool:
+        """
+        Перевіряє, чи є повідомлення потрібною командою.
+
+        :param event: Повідомлення, яке перевіряємо.
+        :return: ``True``, якщо назва команди збіглася.
+        """
+        command = parse_command(event.body, prefix=self._prefix)
+        return command is not None and command.name in self._names
+
+
+class TextFilter(BaseFilter[MessageEvent]):
+    """Пропускає повідомлення, текст якого повністю збігається з одним із указаних."""
+
+    def __init__(self, text: str, *variants: str) -> None:
+        """
+        Запам'ятовує тексти. Великі й малі літери не розрізняються.
+
+        :param text: Текст, який шукаємо.
+        :param variants: Інші тексти, які теж підходять.
+        """
+        self._texts = frozenset(item.casefold() for item in (text, *variants))
+
+    async def check(self, event: MessageEvent) -> bool:
+        """
+        Перевіряє текст, не зважаючи на пробіли з країв.
+
+        :param event: Повідомлення, яке перевіряємо.
+        :return: ``True``, якщо текст збігся.
+        """
+        return event.body.strip().casefold() in self._texts
+
+
+class SenderFilter(BaseFilter[MatrixEvent]):
+    """Пропускає події лише від указаних користувачів."""
+
+    def __init__(self, sender_id: str, *others: str) -> None:
+        """
+        Запам'ятовує користувачів.
+
+        :param sender_id: Користувач, наприклад ``@viktor:localhost``.
+        :param others: Інші користувачі, які теж підходять.
+        """
+        self._sender_ids = frozenset((sender_id, *others))
+
+    async def check(self, event: MatrixEvent) -> bool:
+        """
+        Перевіряє, хто надіслав подію.
+
+        :param event: Будь-яка подія Matrix.
+        :return: ``True``, якщо відправник є в списку.
+        """
+        return event.sender_id in self._sender_ids
+
+
+class RoomFilter(BaseFilter[MatrixEvent]):
+    """Пропускає події лише з указаних кімнат."""
+
+    def __init__(self, room_id: str, *others: str) -> None:
+        """
+        Запам'ятовує кімнати.
+
+        :param room_id: Кімната, наприклад ``!room:localhost``.
+        :param others: Інші кімнати, які теж підходять.
+        """
+        self._room_ids = frozenset((room_id, *others))
+
+    async def check(self, event: MatrixEvent) -> bool:
+        """
+        Перевіряє, де сталася подія.
+
+        :param event: Будь-яка подія Matrix.
+        :return: ``True``, якщо кімната є в списку.
+        """
+        return event.room_id in self._room_ids
+```
+
+#### 1.5.4 Новий файл `tests/unit/core/test_filters.py` (VS Code)
+
+**Частина 1. Початок файлу й розбір команд.**
+
+```python
+# tests/unit/core/test_filters.py
+"""Перевірки готових фільтрів."""
+
+import pytest
+
+from fakes import FakeMessenger
+from mxflow.core.events import HandlerContext, MessageEvent
+from mxflow.core.filters import CommandArgs, CommandFilter, RoomFilter, SenderFilter, TextFilter, parse_command
+from mxflow.core.routing import BaseHandler, Router
+
+
+def make_message(body: str) -> MessageEvent:
+    """Створює повідомлення з потрібним текстом."""
+    return MessageEvent(
+        event_id="$event",
+        room_id="!room:localhost",
+        sender_id="@viktor:localhost",
+        timestamp_ms=1_000,
+        body=body,
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "name", "raw"),
+    [
+        ("!ping", "ping", ""),
+        ("  !ping  ", "ping", ""),
+        ("!Ping", "ping", ""),
+        ("!say Привіт усім", "say", "Привіт усім"),
+        ("!say   Привіт", "say", "Привіт"),
+        ("!say\nПривіт", "say", "Привіт"),
+    ],
+)
+def test_parse_command(body: str, name: str, raw: str) -> None:
+    """Команда ділиться на назву й аргументи."""
+    assert parse_command(body) == CommandArgs(name=name, raw=raw)
+
+
+@pytest.mark.parametrize("body", ["", "   ", "ping", "!", "! ping", "Напиши !ping"])
+def test_parse_command_ignores_plain_text(body: str) -> None:
+    """Звичайний текст не вважається командою."""
+    assert parse_command(body) is None
+
+
+def test_command_args_items() -> None:
+    """Аргументи можна отримати окремими словами."""
+    assert CommandArgs(name="add", raw="молоко  хліб").items == ("молоко", "хліб")
+    assert CommandArgs(name="add", raw="").items == ()
+```
+
+`parametrize` ви вже бачили: один тест виконується для кожного рядка списку. Тут рядок містить три значення, і вони
+потрапляють у параметри `body`, `name` і `raw`. Щоб перевірити ще один випадок, досить дописати рядок.
+
+`\n` у `"!say\nПривіт"` — це перенесення рядка: команду написали в одному рядку, а текст у наступному.
+
+Перші тести оголошено як звичайні `def`, без `async`: `parse_command` нічого не чекає.
+
+**Частина 2. Фільтри.** Додаємо нижче:
+
+```python
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [("!ping", True), ("!P", True), ("!ping зараз", True), ("!pingpong", False), ("ping", False)],
+)
+async def test_command_filter(body: str, expected: bool) -> None:
+    """Фільтр порівнює назву команди цілком і знає інші її назви."""
+    assert await CommandFilter("ping", "p").check(make_message(body)) is expected
+
+
+async def test_command_filter_with_custom_prefix() -> None:
+    """Префікс можна замінити, і тоді стандартний не діє."""
+    command_filter = CommandFilter("ping", prefix="/")
+
+    assert await command_filter.check(make_message("/ping"))
+    assert not await command_filter.check(make_message("!ping"))
+
+
+@pytest.mark.parametrize(("body", "expected"), [("так", True), (" Так ", True), ("yes", True), ("так, звісно", False)])
+async def test_text_filter(body: str, expected: bool) -> None:
+    """Текст має збігтися повністю, але регістр і пробіли з країв не важать."""
+    assert await TextFilter("так", "yes").check(make_message(body)) is expected
+
+
+async def test_sender_filter() -> None:
+    """Проходять лише події від указаних користувачів."""
+    event = make_message("Привіт")
+
+    assert await SenderFilter("@admin:localhost", "@viktor:localhost").check(event)
+    assert not await SenderFilter("@admin:localhost").check(event)
+
+
+async def test_room_filter() -> None:
+    """Проходять лише події з указаних кімнат."""
+    event = make_message("Привіт")
+
+    assert await RoomFilter("!other:localhost", "!room:localhost").check(event)
+    assert not await RoomFilter("!other:localhost").check(event)
+```
+
+`is expected` перевіряє, що результат — саме `True` або `False`. Найважливіший рядок тут `("!pingpong", False)`: він
+стежить, щоб фільтр не плутав схожі команди.
+
+**Частина 3. Усе разом.** Додаємо в кінець файлу:
+
+```python
+class SayHandler(BaseHandler[MessageEvent]):
+    """Повторює аргументи команди ``!say``."""
+
+    event_type = MessageEvent
+    filters = (CommandFilter("say"), SenderFilter("@viktor:localhost"))
+
+    async def handle(self, context: HandlerContext[MessageEvent]) -> None:
+        command = parse_command(context.event.body)
+        if command is not None:
+            await context.answer(command.raw)
+
+
+async def test_handler_uses_command_arguments() -> None:
+    """Фільтр обирає хендлер, а хендлер дістає аргументи."""
+    messenger = FakeMessenger()
+    router = Router()
+    router.add_handler(SayHandler())
+
+    assert await router.dispatch(make_message("!say Привіт усім"), messenger)
+    assert not await router.dispatch(make_message("Привіт усім"), messenger)
+
+    assert [message.text for message in messenger.sent] == ["Привіт усім"]
+```
+
+Це зразок справжнього хендлера з аргументами. Фільтр лише вирішує, **чи** братися, і повертає `bool`. Самі аргументи хендлер
+дістає тією ж функцією `parse_command`.
+
+Навіщо `if command is not None`, якщо фільтр уже все перевірив? Ми це знаємо, а `mypy` — ні: для нього `parse_command` може
+повернути `None`. План теж вимагає такої перевірки перед доступом до полів. Без неї `mypy` видасть помилку.
+
+⚠️ Якщо у фільтрі задано свій `prefix`, той самий треба передати й у `parse_command`, інакше хендлер нічого не знайде.
+
+Щоб отримати файл повністю, розташуйте три частини одну за одною, між ними по два порожні рядки.
+
+#### 1.5.5 Перевірка (термінал)
+
+```bash
+$ cd ~/projects/mxflow
+$ uv run ruff check .
+$ uv run ruff format --check .
+$ uv run mypy src tests
+$ uv run pytest -m "not integration" --cov=mxflow.core
+```
+
+Очікувано: усі перевірки без помилок, `43 passed`, покриття 100%. До сімнадцяти попередніх додалося двадцять шість:
+`parametrize` рахує кожен рядок як окремий тест.
+
+#### 1.5.6 Дослід: навіщо розбирати команду
+
+Чи не простіше перевірити, з чого починається текст? Спробуймо.
+
+1. У `CommandFilter.check` тимчасово замініть рядок із `return` на такий:
+
+   ```python
+   return event.body.startswith("!ping")
+   ```
+
+2. Запустіть `uv run pytest -m "not integration"`. Впадуть чотири тести, і серед них `test_command_filter[!pingpong-False]`:
+   бот прийняв чужу команду за свою.
+3. Поверніть рядок `return command is not None and command.name in self._names` і переконайтеся, що знову `43 passed`.
+
+#### 1.5.7 Коміт і push (термінал)
+
+```bash
+$ git status
+$ git add .gitignore src tests docs
+$ git commit -m "feat(core): додати фільтри команд, тексту, відправника й кімнати"
+$ git push -u origin feat/core-filters
+```
+
+Тепер `git add docs` безпечний: `.obsidian` git уже не бачить. `-u origin feat/core-filters` потрібен, бо гілка нова.
+
+#### 1.5.8 Pull Request (термінал)
+
+**Дія 1. Створити PR і дочекатися перевірок.**
+
+```bash
+$ git status
+$ gh pr create --base main --title "feat(core): фільтри команд, тексту, відправника й кімнати" --body "Крок 1.5: CommandFilter, CommandArgs, parse_command, TextFilter, SenderFilter, RoomFilter і тести."
+$ gh pr checks --watch
+```
+
+Перегляньте на GitHub вкладку *Files changed*: чи не лишився там `startswith("!ping")` із досліду?
+
+**Дія 2. Злити й оновити `main` у себе.** Лише коли `Python 3.14` зелений:
+
+```bash
+$ gh pr merge --squash --delete-branch --subject "feat(core): фільтри команд, тексту, відправника й кімнати"
+$ git switch main
+$ git pull --prune
+$ git log --oneline -1
+```
+
+Останній рядок має показати щойно злитий коміт. На цьому всі частини ядра з плану написано: події, маршрутизація та фільтри.
+Далі звіримо етап 1 з вимогами плану й перейдемо до етапу 2, де бот уперше заговорить зі справжнім сервером.
