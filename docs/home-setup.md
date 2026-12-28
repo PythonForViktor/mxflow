@@ -46,12 +46,12 @@ git commit -m "wip: незавершена робота"
 Тепер надсилаємо гілку:
 
 ```bash
-git push -u origin feat/core-events
+git push -u origin feat/core-routing
 ```
 
 `-u` запам'ятовує зв'язок між вашою гілкою і гілкою на GitHub, тому далі досить просто `git push`.
 
-**Перевірка:** `git status -sb` показує `## feat/core-events...origin/feat/core-events` без слова `ahead`.
+**Перевірка:** `git status -sb` показує `## feat/core-routing...origin/feat/core-routing` без слова `ahead`.
 
 ⚠️ Поки гілку не надіслано, вона існує лише на цьому комп'ютері. Удома її не буде.
 
@@ -256,7 +256,7 @@ mkdir -p ~/projects
 cd ~/projects
 git clone git@github.com:PythonForViktor/mxflow.git
 cd mxflow
-git switch feat/core-events
+git switch feat/core-routing
 ```
 
 `clone` завантажує репозиторій з усією історією, `switch` переходить на робочу гілку.
@@ -285,7 +285,7 @@ uv run mypy src tests
 uv run pytest
 ```
 
-Усі мають завершитися без помилок. До виконання кроку 1.2 самовчителя `pytest` показує `5 passed`, після нього `9 passed`.
+Усі мають завершитися без помилок. Після кроку 1.3 самовчителя `pytest` показує `13 passed`; з новими кроками тестів більшає.
 
 🎉 Від цього місця вже можна писати код.
 
@@ -501,7 +501,7 @@ PY
 
 ```bash
 cd ~/projects/mxflow
-git switch feat/core-events
+git switch feat/core-routing
 git pull
 uv sync --locked --all-extras
 ```
@@ -530,7 +530,7 @@ git pull
 git fetch --prune
 ```
 
-Нову гілку створюйте вже від свіжого `main`. Її назву підставляйте в команди вище замість `feat/core-events`.
+Нову гілку створюйте вже від свіжого `main`. Її назву підставляйте в команди вище замість `feat/core-routing`.
 
 ### Типові ситуації
 
@@ -562,7 +562,7 @@ git rebase --continue
 
 - [ ] `wsl --list --verbose` показує Ubuntu з версією 2
 - [ ] `ssh -T git@github.com` вітається з `PythonForViktor`
-- [ ] `git status` показує гілку `feat/core-events`
+- [ ] `git status` показує гілку `feat/core-routing`
 - [ ] `uv run pytest` зелений
 - [ ] у VS Code є напис `WSL: ...`
 - [ ] Claude Code пам'ятає, де ви зупинилися (за бажанням)
